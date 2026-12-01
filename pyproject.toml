@@ -21,6 +21,7 @@ dependencies = [
     "openpyxl>=3.1.1",
     "uvicorn>=0.30.0",
     "starlette>=0.37.0",
+    "prometheus-client>=0.20.0",  # /metrics endpoint for Prometheus/Grafana (src/hosted/metrics.py)
 ]
 
 [project.optional-dependencies]

@@ -2,12 +2,14 @@ import asyncio
 import copy
 import json
 import logging
+import time
 from dataclasses import replace
 
 import httpx
 
 from src.config.ahq_services import settings
 from src.config.credentials import AhqCredentials
+from src.hosted.metrics import UPSTREAM_DURATION, UPSTREAM_REQUESTS
 
 logger = logging.getLogger(__name__)
 
@@ -97,18 +99,24 @@ class BaseAhqClient:
         headers = self._extra_headers(extra_headers) if extra_headers else self._headers
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = time.monotonic()
             try:
                 r = await self._client.request(
                     method, url, headers=headers, params=params,
                     json=json if content is None else None, content=content, timeout=timeout
                 )
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout) as exc:
+                UPSTREAM_REQUESTS.labels(method=method, status="error").inc()
+                UPSTREAM_DURATION.labels(method=method).observe(time.monotonic() - started)
                 if attempt == MAX_ATTEMPTS:
                     raise
                 logger.warning("TestBots request %s %s failed (%s), retrying (%d/%d)",
                                 method, url, type(exc).__name__, attempt, MAX_ATTEMPTS)
                 await asyncio.sleep(BACKOFF_BASE_SECONDS * 2 ** (attempt - 1))
                 continue
+
+            UPSTREAM_REQUESTS.labels(method=method, status=f"{r.status_code // 100}xx").inc()
+            UPSTREAM_DURATION.labels(method=method).observe(time.monotonic() - started)
 
             if r.status_code in RETRYABLE_STATUS_CODES and attempt < MAX_ATTEMPTS:
                 logger.warning("TestBots request %s %s got %d, retrying (%d/%d)",
