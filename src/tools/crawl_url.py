@@ -44,6 +44,19 @@ def _crawl_log(message: str) -> None:
     print(f"[crawl] {message}{' | ' + note if note else ''}", file=sys.stderr, flush=True)
 
 MAX_PAGES = 20
+
+# A crawl for a responsive test sees the screen it will run on: a phone or tablet layout often shows a
+# different navigation (a bottom bar, a drawer) than the desktop one, and its locators must be the ones shown.
+DEVICES = {
+    "phone": {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touch": True,
+              "device_scale_factor": 3,
+              "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+                            "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"},
+    "tablet": {"viewport": {"width": 820, "height": 1180}, "is_mobile": True, "has_touch": True,
+               "device_scale_factor": 2,
+               "user_agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+                             "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"},
+}
 # Ceiling on what a caller may ask for. A hosted crawl holds a headless Chromium for its whole run,
 # so the page count is bounded even when the caller wants a whole app.
 MAX_PAGES_LIMIT = 50
@@ -68,7 +81,8 @@ NAV_ITEM_SELECTOR = ", ".join(
 # Sign-out and destructive labels, and layout toggles - collapsing the sidebar hides the labels the
 # rest of its buttons are found by, and the app may remember it.
 NAV_SKIP = re.compile(r"(?i)\b(log\s?out|sign\s?out|delete|remove|archive|reset|clear|disconnect|deactivate|uninstall"
-                      r"|collapse|expand|toggle|theme|dark mode|light mode|language)\b")
+                      r"|collapse|expand|toggle|theme|dark mode|light mode|language"
+                      r"|submit|send|save|confirm|pay|purchase|buy|checkout|close|cancel|dismiss)\b")
 # A control drawn as a plain element with a pointer cursor - React Native Web renders every button,
 # menu item and card that way, with no <a>, <button> or role. Marked by _MARK_PRESSABLES_JS: the
 # outermost such element carrying readable text, outside any real control.
@@ -97,7 +111,10 @@ _MARK_PRESSABLES_JS = r"""(MAX) => {
   return marked;
 }"""
 # The items of a menu a navigation button opened - often rendered outside the navigation itself.
-MENU_ITEM_SELECTOR = '[role="menuitem"]'
+# What a navigation button opens in place: a menu, or a sheet or drawer drawn as a dialog (a phone's "More"
+# sheet holds plain buttons, not menu items).
+MENU_ITEM_SELECTOR = ('[role="menuitem"], [role="dialog"] button, [role="dialog"] [role="button"], '
+                      '[role="dialog"] [role="link"]')
 MAX_NAV_CLICKS = 25  # per crawl
 NAV_STEP_TIMEOUT = 3_000  # ms: how long a navigation click is given to change the address, and Back to return
 NAV_RENDER_WAIT = 700  # ms: for a menu drawn in place, or the start page redrawn after Back
@@ -732,11 +749,12 @@ async def _validate_locators(page: Page, locators: list[dict], deadline: float =
 async def crawl_url(url: str, credentials: dict = None, max_pages: int = MAX_PAGES,
                     hosted: bool = False, follow_links: bool = True, open_by_clicking: list = None,
                     login_url: str = None, open_each: list = None, time_budget_s: int = None,
-                    prefer_paths: list = None) -> dict:
+                    prefer_paths: list = None, device: str = None) -> dict:
     """time_budget_s: how long the caller waits for this crawl, counted from now - time spent
     waiting for a free browser included. The crawl returns what it captured inside it rather than
     run past it, so a caller that gives up at its own deadline never loses every page. Capped at the
-    server's own crawl budget."""
+    server's own crawl budget.
+    device: "phone" or "tablet" crawls with that screen (size, touch, mobile browser); anything else, the desktop."""
     # A caller's budget starts now, before the semaphore: time queued behind other crawls is time it
     # is waiting too. Without one, the server's budget starts once a browser is free, as it always has.
     caller_deadline = (asyncio.get_running_loop().time() + _budget_seconds(time_budget_s)
@@ -754,7 +772,8 @@ async def crawl_url(url: str, credentials: dict = None, max_pages: int = MAX_PAG
 
     site = _log_url(url)
     asked_at = time.monotonic()
-    _crawl_log(f"{site}: asked for, up to {max_pages} pages, sign-in {'yes' if credentials else 'no'}")
+    _crawl_log(f"{site}: asked for, up to {max_pages} pages, sign-in {'yes' if credentials else 'no'}"
+               + (f", {device} screen" if device in DEVICES else ""))
     async with _CRAWL_SEMAPHORE:
         _crawl_log(f"{site}: started after {time.monotonic() - asked_at:.0f}s waiting for a browser")
         deadline = caller_deadline or asyncio.get_running_loop().time() + settings.ahq_mcp_crawl_time_budget_s
@@ -766,7 +785,7 @@ async def crawl_url(url: str, credentials: dict = None, max_pages: int = MAX_PAG
         progress: dict = {}
         crawl = _crawl(url, credentials, max_pages, hosted, follow_links, open_by_clicking, login_url,
                        open_each, deadline, prefer_paths, share_time=bool(time_budget_s or prefer_paths),
-                       progress=progress)
+                       progress=progress, device=device)
         try:
             if caller_deadline is None:
                 result = await crawl
@@ -1236,7 +1255,7 @@ def _opener_label(clicks: list) -> str:
 async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, follow_links: bool = True,
                  open_by_clicking: list = None, login_url: str = None, open_each: list = None,
                  deadline: float = None, prefer_paths: list = None, share_time: bool = False,
-                 progress: dict = None) -> dict:
+                 progress: dict = None, device: str = None) -> dict:
     """progress: filled as the crawl goes - "pages" captured so far and the sign-in's "auth" - so a
     caller that has to stop the crawl still has every page it finished."""
     openers = _openers(open_by_clicking, open_each)
@@ -1272,7 +1291,7 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
             if failure:
                 return {"error": failure}
             browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context()
+        context = await browser.new_context(**DEVICES.get(device or "", {}))
 
         post_login_url = None
         pre_auth_page = None
