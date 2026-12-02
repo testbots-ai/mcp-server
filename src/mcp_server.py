@@ -15,6 +15,7 @@ from src.clients.base_client import AhqApiError
 from src.clients.bundle import ClientBundle, DEFAULT_BUNDLE
 from src.clients.generic_client import SERVICE_MAP
 from src.hosted.audit import audit_log
+from src.hosted import metrics as _metrics
 from src.hosted.rate_limit import OrgRateLimiter
 from src.prompts import get_skill_prompt, list_skill_prompts
 from src.schema.asset_kinds import VALIDATORS, format_validation_error, RunExecutionConfiguration
@@ -1074,6 +1075,9 @@ def _attach_staleness(run, stale_scripts, execution_configuration):
     return run
 
 
+_KNOWN_TOOL_NAMES = frozenset(t.name for t in TOOLS)
+
+
 async def _dispatch_hosted(name: str, arguments: dict, clients: ClientBundle):
     """
     Hosted-only wrapper: per-org rate limiting plus one audit line per tool call. Tool
@@ -1082,22 +1086,35 @@ async def _dispatch_hosted(name: str, arguments: dict, clients: ClientBundle):
     """
     creds = clients.user._credentials
     org = creds.org_id or "unknown"
+    # Metric label only: a caller-supplied unknown tool name must not mint new time series.
+    tool_label = name if name in _KNOWN_TOOL_NAMES else "unknown"
     if not _rate_limiter.allow(org):
+        _metrics.RATE_LIMIT_REJECTIONS.inc()
+        _metrics.TOOL_CALLS.labels(tool=tool_label, status="rate_limited").inc()
         return {
             "error": f"Rate limit exceeded ({settings.ahq_mcp_rate_limit_per_min} calls/min "
                      f"per organization). Retry shortly."
         }
     started = time.monotonic()
+    _metrics.ACTIVE_REQUESTS.inc()
     try:
         result = await _dispatch(name, arguments, clients, is_hosted=True)
     except Exception as e:
+        elapsed = time.monotonic() - started
+        _metrics.TOOL_CALLS.labels(tool=tool_label, status="error").inc()
+        _metrics.TOOL_DURATION.labels(tool=tool_label).observe(elapsed)
         audit_log("tool_call", org=org, project=creds.project_id, tool=name,
-                  duration_ms=int((time.monotonic() - started) * 1000),
+                  duration_ms=int(elapsed * 1000),
                   ok=False, error=_describe(e)[:200])
         raise
+    finally:
+        _metrics.ACTIVE_REQUESTS.dec()
+    elapsed = time.monotonic() - started
     error = result.get("error") if isinstance(result, dict) else None
+    _metrics.TOOL_CALLS.labels(tool=tool_label, status="ok" if error is None else "error").inc()
+    _metrics.TOOL_DURATION.labels(tool=tool_label).observe(elapsed)
     audit_log("tool_call", org=org, project=creds.project_id, tool=name,
-              duration_ms=int((time.monotonic() - started) * 1000),
+              duration_ms=int(elapsed * 1000),
               ok=error is None, **({"error": str(error)[:200]} if error is not None else {}))
     return result
 

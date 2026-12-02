@@ -122,6 +122,24 @@ with a random ≥64-char `AHQ_MCP_AUTH_SECRET`; chart from `deploy/argocd-chart-
 into kubernetes-argocd-apps; gateway change making `/ahq-mcp-server/**` permitAll (like
 `testbot-mcp-server` — OAuth Bearer tokens we issue can't pass the gateway's own auth).
 
+### Monitoring (Prometheus / Grafana)
+
+The hosted server exposes Prometheus metrics at `GET /metrics` (port 8000, no auth — Prometheus
+scrapes the pod directly, in-cluster). Do **not** route `/metrics` through the public gateway/ALB.
+
+| Metric | Labels |
+|---|---|
+| `mcp_tool_calls_total` | `tool`, `status` (`ok` / `error` / `rate_limited`) |
+| `mcp_tool_call_duration_seconds` | `tool` |
+| `mcp_auth_events_total` | `event` (`auth.consent_ok`, `auth.consent_fail`, ...) |
+| `mcp_rate_limit_rejections_total` | — |
+| `mcp_active_requests` | — |
+| `mcp_upstream_requests_total` / `mcp_upstream_request_duration_seconds` | `method`, `status` (`2xx`/`4xx`/`5xx`/`error`) |
+
+Labels are deliberately low-cardinality: never org/project ids, tool arguments or tokens. Metrics
+are per pod, so dashboards must `sum` across replicas. Logs are the existing JSON audit lines on
+stdout (`ahq.audit`), collected by Promtail into Loki as `app="ahq-mcp-server"`.
+
 ## Note on `skills/` vs `.claude/skills/`
 
 `skills/<name>/SKILL.md` is the plugin-distribution layout (what `/plugin install` picks up).

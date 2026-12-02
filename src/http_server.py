@@ -6,11 +6,12 @@ from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
 import httpx
 import uvicorn
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
 from mcp.server.auth.handlers.metadata import ProtectedResourceMetadataHandler
@@ -37,6 +38,12 @@ except PackageNotFoundError:
 
 async def healthz(request):
     return PlainTextResponse("ok")
+
+
+async def metrics(request):
+    # Prometheus scrape target. Unauthenticated by design (Prometheus has no token) — it is only
+    # reachable in-cluster via the pod IP; the gateway route must never forward /metrics publicly.
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 async def status(request):
@@ -137,6 +144,7 @@ def create_app(settings):
 
     routes = [
         Route("/healthz", healthz),
+        Route("/metrics", metrics),
         Route("/status", status),
         Route("/tools", tools_catalog),
         Route(
