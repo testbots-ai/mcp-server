@@ -16,7 +16,7 @@ AFTER_CLICK_WAIT_MS = 1_500
 NEVER_CLICK = re.compile(
     r"\b(delete|remove|archive|discard|trash|erase|purge|wipe|reset|clear( all)?|log\s?out|sign\s?out|"
     r"deactivate|disable|disconnect|revoke|uninstall|unsubscribe|cancel (subscription|plan|account)|"
-    r"run|execute|re-?run|stop|send|submit|publish|deploy|merge|pay|purchase|buy|checkout|"
+    r"run|execute|re-?run|stop|send|submit|save|publish|deploy|merge|pay|purchase|buy|checkout|"
     r"confirm|approve|reject|transfer)\b", re.IGNORECASE)
 CLICK_TIMEOUT_MS = 5_000
 NEW_TAB_WAIT_STEPS = 20  # x 500 ms: how long a target="_blank" link is given to open its tab
@@ -115,6 +115,17 @@ async def open_by_clicking(page, texts, hosted: bool = False) -> dict:
         if target is None:
             not_found.append(text)
             break
+        try:
+            # A form's own submit button saves what is in it whatever it is called ("Add", "Create"):
+            # it is captured, never clicked, so opening things can never change the app's data.
+            submits = await target.evaluate(
+                "el => !!(el.form && (el.type === 'submit' || el.type === 'image'))")
+        except Exception:
+            submits = False
+        if submits:
+            return {"opened_by_clicking": opened, "could_not_open": [text], "refused": text,
+                    "open_note": (f'"{text}" was not clicked: it submits a form, which would save it. Its '
+                                  "element is captured without clicking it.")}
         # Tabs are collected as they open: a tab a link opens can appear well after the click returns,
         # so a list of tabs taken afterwards is not reliable.
         new_tabs_opened = []

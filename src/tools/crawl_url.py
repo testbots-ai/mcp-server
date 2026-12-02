@@ -103,7 +103,7 @@ _MARK_PRESSABLES_JS = r"""(MAX) => {
     if (el.closest(CONTROL)) continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
-    const text = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
     if (!text || text.length > MAX) continue;
     el.setAttribute('data-crawl-pressable', '');
     marked++;
@@ -245,6 +245,16 @@ async def _submit_near(page, field) -> None:
         await button.first.click()
     else:
         await field.press("Enter")
+
+
+# True when something else (a cookie banner, a chat bubble) is on top of the element's centre once it is scrolled
+# into view: a click there lands on that instead.
+_COVERED_JS = """el => {
+  el.scrollIntoView({block: 'center'});
+  const r = el.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  return !!top && top !== el && !el.contains(top);
+}"""
 
 
 async def _otp_sign_in(page, credentials: dict) -> str | None:
@@ -515,6 +525,52 @@ async def _extract_locators(page: Page) -> list[dict]:
             return out;
         };
 
+        // What a form asks of a field, read from the page - never by submitting it: required by its
+        // attribute or by the "*" by its label, the format it accepts, and a dropdown's choices.
+        const FIELD_BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
+        const fieldRules = (el, t, label) => {
+            if (!/^(input|select|textarea)$/.test(t) && !/^(combobox|textbox)$/.test(el.getAttribute('role') || '')) return null;
+            const box = (el.closest(FIELD_BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+            const boxLabel = box ? box.querySelector('label') : null;
+            const marked = /\*\s*$|^\s*\*/.test(label || '') || /\*/.test(boxLabel ? boxLabel.textContent : '')
+                || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i], abbr[title="required" i], [aria-label="required" i]'));
+            const rules = {};
+            if (el.required || el.getAttribute('aria-required') === 'true' || marked) rules.required = true;
+            if (el.getAttribute('pattern')) rules.pattern = el.getAttribute('pattern').slice(0, 100);
+            if (el.maxLength > 0 && el.maxLength < 100000) rules.maxLength = el.maxLength;
+            if (el.minLength > 0) rules.minLength = el.minLength;
+            if (el.getAttribute('min')) rules.min = el.getAttribute('min');
+            if (el.getAttribute('max')) rules.max = el.getAttribute('max');
+            if (t === 'select') {
+                const options = [...el.options].map(o => clean(o.textContent)).filter(o => o && o.length <= MAX_TEXT);
+                if (options.length) rules.options = options.slice(0, 20);
+            } else if (el.getAttribute('data-crawl-options')) {
+                try { rules.options = JSON.parse(el.getAttribute('data-crawl-options')); } catch (e) {}
+            }
+            if (el.getAttribute('data-crawl-error')) rules.errorWhenEmpty = el.getAttribute('data-crawl-error');
+            return Object.keys(rules).length ? rules : null;
+        };
+        // A control inside one row of a list (its Edit pencil, its Delete bin), as a locator for that
+        // control in ANY row: the row is named by a "{row}" placeholder, filled with a record's name
+        // when a test acts on the record it added. A menu's own items are not rows.
+        const rowTemplate = (el, t) => {
+            if (/^(input|select|textarea)$/.test(t)) return null;
+            const row = el.closest('tr, [role="row"], li, [role="listitem"]');
+            if (!row || row.closest('nav, header, [role="navigation"], [role="menu"], [role="menubar"], [role="tablist"]')) return null;
+            const siblings = row.parentElement ? [...row.parentElement.children].filter(r => r.tagName === row.tagName) : [];
+            if (siblings.length < 2) return null;
+            // A row holds a record and its controls; an item that is only this control is a menu entry.
+            if (clean(row.textContent) === clean(el.textContent)) return null;
+            const own = el.getAttribute('aria-label') ? `//${t}[@aria-label=${lit(el.getAttribute('aria-label'))}]`
+                : el.getAttribute('title') ? `//${t}[@title=${lit(el.getAttribute('title'))}]`
+                : el.getAttribute('data-testid') ? `//${t}[@data-testid=${lit(el.getAttribute('data-testid'))}]`
+                : (clean(el.textContent) && clean(el.textContent).length <= 40) ? `//${t}[normalize-space(.)=${lit(clean(el.textContent))}]`
+                : null;
+            if (!own) return null;
+            const rowTag = row.getAttribute('role') ? `*[@role='${row.getAttribute('role')}']` : tag(row);
+            return `//${rowTag}[.//*[normalize-space(.)={row}]]${own}`;
+        };
+
         const elements = [];
         document.querySelectorAll(
             'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="combobox"], [onclick], [data-crawl-pressable]'
@@ -567,13 +623,15 @@ async def _extract_locators(page: Page) -> list[dict]:
                 // "TEST MANAGEMENT", and a locator written against the rendered string matches
                 // nothing. Both are returned so the caller can pick, and textTransform names
                 // the reason when they disagree.
-                text: (el.innerText || el.value || '').trim().slice(0, 100),
+                // A checkbox's or radio's value is "on" unless set: never what it is called.
+                text: (el.innerText || (/^(checkbox|radio)$/i.test(el.type || '') ? '' : el.value) || '').trim().slice(0, 100),
                 textContent: (el.textContent || '').trim().slice(0, 100),
                 textTransform: (function () {
                     var tt = getComputedStyle(el).textTransform;
                     return (tt && tt !== 'none') ? tt : null;
                 })(),
                 ariaLabel: el.getAttribute('aria-label') || null,
+                title: el.getAttribute('title') || null,
                 // Where a link really goes (absolute; "mailto:"/"tel:" kept as written), so a test can
                 // check the page it opens instead of guessing from the link's text. A button wrapped in a
                 // link goes where the link goes.
@@ -589,6 +647,8 @@ async def _extract_locators(page: Page) -> list[dict]:
                 // Kept as the raw position for de-duplication across menu expansions.
                 xpath: positional,
                 candidates: candidates,
+                ...(function () { const r = fieldRules(el, t, label); return r ? { rules: r } : {}; })(),
+                ...(function () { const r = rowTemplate(el, t); return r ? { rowTemplate: r } : {}; })(),
             });
         });
         return elements;
@@ -749,7 +809,7 @@ async def _validate_locators(page: Page, locators: list[dict], deadline: float =
 async def crawl_url(url: str, credentials: dict = None, max_pages: int = MAX_PAGES,
                     hosted: bool = False, follow_links: bool = True, open_by_clicking: list = None,
                     login_url: str = None, open_each: list = None, time_budget_s: int = None,
-                    prefer_paths: list = None, device: str = None) -> dict:
+                    prefer_paths: list = None, device: str = None, open_create_forms: int = 0) -> dict:
     """time_budget_s: how long the caller waits for this crawl, counted from now - time spent
     waiting for a free browser included. The crawl returns what it captured inside it rather than
     run past it, so a caller that gives up at its own deadline never loses every page. Capped at the
@@ -785,7 +845,7 @@ async def crawl_url(url: str, credentials: dict = None, max_pages: int = MAX_PAG
         progress: dict = {}
         crawl = _crawl(url, credentials, max_pages, hosted, follow_links, open_by_clicking, login_url,
                        open_each, deadline, prefer_paths, share_time=bool(time_budget_s or prefer_paths),
-                       progress=progress, device=device)
+                       progress=progress, device=device, open_create_forms=open_create_forms)
         try:
             if caller_deadline is None:
                 result = await crawl
@@ -924,6 +984,129 @@ async def _dismiss_overlays(page, watch_ms: int = OVERLAY_WAIT_STEPS * 500) -> l
     return found
 
 
+FORM_PROBE_MAX_DROPDOWNS = 6
+FORM_PROBE_WAIT_MS = 400
+FORM_PROBE_BUDGET_S = 5  # per page: a crawl's pages share one time budget
+# A form that makes a record: one with a required field. A list's search and filter bar has none, and
+# opening each of its dropdowns only spent the crawl's time (27 s -> 45 s on an HR app's employee list).
+_HAS_DATA_FORM_JS = r"""() => [...document.querySelectorAll('form, [role="dialog"]')].some(f =>
+  f.querySelector('[required], [aria-required="true"], .ant-form-item-required, .required')
+  || [...f.querySelectorAll('label')].some(l => /\*/.test(l.textContent || '')))"""
+# The dropdowns of a form or dialog that draw their own list (antd, MUI, react-select): the choices
+# exist only while it is open.
+_FORM_DROPDOWNS = ('form [role="combobox"], [role="dialog"] [role="combobox"], '
+                   'form [aria-haspopup="listbox"], [role="dialog"] [aria-haspopup="listbox"]')
+_OPEN_OPTIONS_JS = r"""(MAX) => [...document.querySelectorAll('[role="option"]')]
+    .filter(o => { const r = o.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+    .map(o => (o.innerText || o.textContent || '').replace(/\s+/g, ' ').trim())
+    .filter(t => t && t.length <= MAX).slice(0, 20)"""
+# Each empty required field of a form is focused and left, typing nothing, so a form that checks a
+# field when it is left shows its own message ("Name is required"). The message is put on the field
+# for the capture to read.
+_TOUCH_REQUIRED_JS = r"""() => {
+  const BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
+  const ERRORS = '[role="alert"], .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, .invalid-feedback, .error-message, .field-error, [class*="error"]:not(input):not(textarea):not(select)';
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const fields = [...document.querySelectorAll('form input, form textarea, [role="dialog"] input, [role="dialog"] textarea')].filter(el => {
+    if (/^(hidden|checkbox|radio|file|submit|button|image|reset|password)$/i.test(el.type) || el.value) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return false;
+    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const label = (el.labels && el.labels[0] ? el.labels[0].textContent : '') + (box && box.querySelector('label') ? box.querySelector('label').textContent : '');
+    return el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(label)
+      || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i]'));
+  }).slice(0, 15);
+  const messageOf = el => {
+    const ids = (el.getAttribute('aria-describedby') || '') + ' ' + (el.getAttribute('aria-errormessage') || '');
+    const described = ids.split(/\s+/).filter(Boolean).map(id => document.getElementById(id)).filter(Boolean)
+      .map(n => clean(n.textContent)).filter(Boolean).join(' ');
+    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const shown = box ? [...box.querySelectorAll(ERRORS)].map(n => clean(n.textContent)).filter(t => t && t.length <= 120).join(' ') : '';
+    return clean(described + ' ' + shown);
+  };
+  const before = fields.map(messageOf);
+  for (const el of fields) { try { el.focus(); el.blur(); } catch (e) {} }
+  return { count: fields.length, before };
+}"""
+_READ_REQUIRED_MESSAGES_JS = r"""(before) => {
+  const BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
+  const ERRORS = '[role="alert"], .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, .invalid-feedback, .error-message, .field-error, [class*="error"]:not(input):not(textarea):not(select)';
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const fields = [...document.querySelectorAll('form input, form textarea, [role="dialog"] input, [role="dialog"] textarea')].filter(el => {
+    if (/^(hidden|checkbox|radio|file|submit|button|image|reset|password)$/i.test(el.type) || el.value) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return false;
+    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const label = (el.labels && el.labels[0] ? el.labels[0].textContent : '') + (box && box.querySelector('label') ? box.querySelector('label').textContent : '');
+    return el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(label)
+      || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i]'));
+  }).slice(0, 15);
+  let found = 0;
+  fields.forEach((el, i) => {
+    const ids = (el.getAttribute('aria-describedby') || '') + ' ' + (el.getAttribute('aria-errormessage') || '');
+    const described = ids.split(/\s+/).filter(Boolean).map(id => document.getElementById(id)).filter(Boolean)
+      .map(n => clean(n.textContent)).filter(Boolean).join(' ');
+    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const shown = box ? [...box.querySelectorAll(ERRORS)].map(n => clean(n.textContent)).filter(t => t && t.length <= 120).join(' ') : '';
+    const now = clean(described + ' ' + shown);
+    // Only a message the leaving brought up: helper text that was always there is not an error.
+    if (now && now !== (before[i] || '') && now.length <= 160) { el.setAttribute('data-crawl-error', now); found++; }
+  });
+  return found;
+}"""
+
+
+async def _probe_form(page, opened: bool = False) -> dict:
+    """What a form on the page asks for, read without submitting it: each self-drawn dropdown's
+    choices (opened, read and closed) and the message each empty required
+    field shows once it is left. Nothing is typed, chosen, saved or submitted, so the app's data is
+    never changed. Best-effort: whatever fails here only leaves that detail out of the capture."""
+    found = {"dropdowns_read": 0, "required_messages": 0}
+    try:
+        # A page opened to show a form (an Add dialog) is read; any other page only when it holds a form
+        # with a required field - never a list's search and filter bar.
+        if not await page.evaluate(_HAS_DATA_FORM_JS) and not (opened and await page.locator("form, [role=dialog]").count()):
+            return found
+    except Exception:
+        return found
+    loop = asyncio.get_running_loop()
+    stop_at = loop.time() + FORM_PROBE_BUDGET_S
+    try:
+        dropdowns = page.locator(_FORM_DROPDOWNS)
+        for index in range(min(await dropdowns.count(), FORM_PROBE_MAX_DROPDOWNS)):
+            if loop.time() > stop_at:
+                break
+            dropdown = dropdowns.nth(index)
+            try:
+                if not await dropdown.is_visible() or await dropdown.get_attribute("data-crawl-options"):
+                    continue
+                await dropdown.click(timeout=1_000)
+                await page.wait_for_timeout(FORM_PROBE_WAIT_MS)
+                options = await page.evaluate(_OPEN_OPTIONS_JS, MAX_LOCATOR_TEXT)
+                # Escape closes the list without choosing. Inside a dialog it can close the dialog too, so
+                # there Tab leaves the list instead (some lists take the highlighted choice on Tab - a
+                # value in the open form only, never saved).
+                in_dialog = await dropdown.evaluate(
+                    "el => !!el.closest('[role=dialog], [role=alertdialog], [aria-modal=true], dialog')")
+                await page.keyboard.press("Tab" if in_dialog else "Escape")
+                await page.wait_for_timeout(150)
+                if options:
+                    await dropdown.evaluate("(el, o) => el.setAttribute('data-crawl-options', JSON.stringify(o))", options)
+                    found["dropdowns_read"] += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        touched = await page.evaluate(_TOUCH_REQUIRED_JS)
+        if touched.get("count"):
+            await page.wait_for_timeout(FORM_PROBE_WAIT_MS)
+            found["required_messages"] = await page.evaluate(_READ_REQUIRED_MESSAGES_JS, touched.get("before") or [])
+    except Exception:
+        pass
+    return found
+
+
 async def _capture_page(page, final_url: str = None, opened: bool = False,
                         overlay_watch_ms: int = OVERLAY_WAIT_STEPS * 500, deadline: float = None) -> dict:
     """One page's locator harvest, in the shape the tool returns per page.
@@ -935,6 +1118,8 @@ async def _capture_page(page, final_url: str = None, opened: bool = False,
     # A page opened by clicking holds the dialog or menu that was asked for: closing overlays would
     # close it, and expanding navigation would click away from it.
     overlays = [] if opened else await _dismiss_overlays(page, overlay_watch_ms)
+    # Before the harvest, so each field's choices and required message are read along with it.
+    probed = await _probe_form(page, opened)
     locators = await _extract_locators(page)
     # Taken before validation, which replaces each raw position with the chosen locator.
     seen = {(loc.get("xpath"), loc.get("text")) for loc in locators}
@@ -961,6 +1146,7 @@ async def _capture_page(page, final_url: str = None, opened: bool = False,
         "resolution_rate": resolution_rate,
         "passes_threshold": resolution_rate >= 0.80,
         "menus_expanded": opened_menus,
+        **({"form_probe": probed} if any(probed.values()) else {}),
         **({"overlays_on_arrival": overlays,
             "overlay_note": ("These were open over the page when it loaded and would block every click "
                              "behind them. A test of this page must close them first with the "
@@ -1007,6 +1193,8 @@ async def _expand_navigation(page, seen: set, deadline: float = None) -> tuple[d
     opened = 0
     start_url = page.url
     loop = asyncio.get_running_loop()
+    phone_menu = await _open_phone_menu(page, seen, revealed, deadline)
+    opened += 1 if phone_menu else 0
     for _ in range(MAX_MENU_EXPANSIONS):
         if deadline is not None and loop.time() >= deadline:
             break
@@ -1047,7 +1235,143 @@ async def _expand_navigation(page, seen: set, deadline: float = None) -> tuple[d
                 loc["openedBy"] = opener
         revealed["all"] += fresh
         revealed["valid"] += await _validate_locators(page, fresh, **({} if deadline is None else {"deadline": deadline}))
+    if phone_menu:
+        await _close_phone_menu(page, phone_menu)
     return revealed, opened
+
+
+# A phone or tablet layout hides the app's navigation behind a menu button, and often builds the menu only once
+# it is opened: until then the page holds no link to any other page, and the crawl stopped at the first one.
+PHONE_MENU_MAX_WIDTH = 1024  # px: wider than this is a desktop layout, its navigation already shown
+PHONE_MENU_TOP = 160  # px: the menu button sits in the top bar
+_PHONE_MENU_BUTTON_JS = r"""(TOP) => {
+  const NAMED = /\b(menu|navigation|nav|sidebar|drawer|hamburger)\b|☰|≡/i;
+  const seen = new Set();
+  const pick = [];
+  for (const el of document.querySelectorAll('button, [role="button"], a:not([href]), [aria-controls], [aria-haspopup]')) {
+    if (seen.has(el) || el.closest('form, [role="dialog"]')) continue;
+    seen.add(el);
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || r.top > TOP || r.width > 96) continue;
+    const name = [el.getAttribute('aria-label'), el.getAttribute('title'), el.innerText,
+                  el.getAttribute('data-testid'), el.id, typeof el.className === 'string' ? el.className : '']
+      .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    const named = NAMED.test(name);
+    const iconOnly = !(el.innerText || '').trim() && !!el.querySelector('svg, img, i, span');
+    const opens = el.getAttribute('aria-expanded') === 'false' || el.hasAttribute('aria-haspopup');
+    if (!named && !(iconOnly && opens)) continue;
+    pick.push({ el, score: (named ? 2 : 0) + (opens ? 1 : 0) });
+  }
+  pick.sort((a, b) => b.score - a.score);
+  if (!pick.length) return null;
+  const el = pick[0].el;
+  el.setAttribute('data-crawl-phone-menu', 'true');
+  return (el.getAttribute('aria-label') || el.getAttribute('title') || (el.innerText || '').trim() || 'Menu').slice(0, 60);
+}"""
+
+
+async def _open_phone_menu(page, seen: set, revealed: dict, deadline: float = None):
+    """On a phone or tablet screen, opens the menu button in the top bar and captures what its menu holds, each item
+    marked as opened by it (a test taps it first). Its label when opened, else None; closed by _close_phone_menu."""
+    # Unknown screen size (a page with no viewport): a desktop's, as before.
+    size = getattr(page, "viewport_size", None) or {}
+    if not size or size.get("width", PHONE_MENU_MAX_WIDTH + 1) > PHONE_MENU_MAX_WIDTH:
+        return None
+    try:
+        label = await page.evaluate(_PHONE_MENU_BUTTON_JS, PHONE_MENU_TOP)
+        if not label:
+            return None
+        start_url = page.url
+        await page.locator('[data-crawl-phone-menu="true"]').first.click(timeout=3_000)
+        await page.wait_for_timeout(NAV_RENDER_WAIT)
+        if page.url != start_url:
+            # A link, not a menu: back to the page being captured.
+            await page.go_back(wait_until="domcontentloaded")
+            return None
+    except Exception:
+        return None
+    fresh = [loc for loc in await _extract_locators(page) if (loc.get("xpath"), loc.get("text")) not in seen]
+    for loc in fresh:
+        seen.add((loc.get("xpath"), loc.get("text")))
+        loc["openedBy"] = label
+    revealed["all"] += fresh
+    revealed["valid"] += await _validate_locators(page, fresh, **({} if deadline is None else {"deadline": deadline}))
+    _crawl_log(f"{urlparse(page.url).netloc}{urlparse(page.url).path}: opened the phone menu {label!r}, {len(fresh)} control(s) inside")
+    return label
+
+
+async def _close_phone_menu(page, label: str) -> None:
+    """Closes the phone menu again, so what is clicked next on the page is not behind it."""
+    try:
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(300)
+        button = page.locator('[data-crawl-phone-menu="true"]').first
+        if await button.count() and await button.get_attribute("aria-expanded") == "true":
+            await button.click(timeout=2_000)
+            await page.wait_for_timeout(300)
+    except Exception:
+        pass
+
+
+# Forms opened by one crawl, and the time a crawl keeps for its pages: a form is only opened with more than this left.
+MAX_CREATE_FORMS = 3
+CREATE_FORM_MIN_LEFT_MS = 45_000
+# A control that opens a form to add a record: "Add Prospect", "+ New Doc", "Create Application". Never one whose
+# words after the verb name no record ("Add to cart", "New tab", "Add filter").
+_CREATE_CONTROLS_JS = r"""() => {
+  const CREATE = /^\s*\+?\s*(?:create|add|new)\b\s*(.*)$/i;
+  const NOT_A_FORM = /^(?:to\b|tab\b|window\b|filter|comment\b|row\b|column\b|widget\b)/i;
+  const found = [];
+  for (const el of document.querySelectorAll('button, [role="button"], a')) {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || el.closest('form') && (el.type === 'submit' || el.type === 'image')) continue;
+    const text = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const m = text.length <= 40 ? CREATE.exec(text) : null;
+    if (!m || NOT_A_FORM.test(m[1]) || found.includes(text)) continue;
+    found.push(text);
+  }
+  return found;
+}"""
+
+
+async def _open_create_forms(page, page_url: str, pending, limit: int, tried: set, pages_data: list, hosted: bool,
+                             time_left_ms, deadline: float) -> int:
+    """Opens this page's Add / Create / New forms one at a time, each captured as its own page entry marked with the
+    control that opened it ("opened_for_form"), and leaves the page as it loaded. Never clicks a submit: opening
+    forms changes no data. Returns how many were opened."""
+    try:
+        labels = [t for t in await page.evaluate(_CREATE_CONTROLS_JS) if t not in tried]
+    except Exception:
+        return 0
+    opened = 0
+    for label in labels:
+        if opened >= limit or time_left_ms() < CREATE_FORM_MIN_LEFT_MS:
+            break
+        tried.add(label)
+        try:
+            if opened:
+                # The form before is open over the page: the next one is opened from the page as it loads.
+                await _goto(page, page_url, timeout=max(5_000, min(PAGE_LOAD_TIMEOUT, time_left_ms())), deadline=deadline)
+                await _wait_for_content(page, pending, max(1_000, min(SETTLE_CAP, time_left_ms())))
+            opening = await _open_by_clicking(page, [label], hosted)
+            if not opening.get("opened_by_clicking"):
+                continue
+            captured = await _capture_page(page, page.url, opened=True)
+            captured.update(opening)
+            captured["opened_for_form"] = label
+            pages_data.append(captured)
+            opened += 1
+            _crawl_log(f"{urlparse(page_url).netloc}{urlparse(page_url).path}: opened the form {label!r}")
+        except Exception:
+            continue
+    if opened:
+        try:
+            # The navigation buttons are clicked next, from the page as it loads, not from behind an open form.
+            await _goto(page, page_url, timeout=max(5_000, min(PAGE_LOAD_TIMEOUT, time_left_ms())), deadline=deadline)
+            await _wait_for_content(page, pending, max(1_000, min(SETTLE_CAP, time_left_ms())))
+        except Exception:
+            pass
+    return opened
 
 
 async def _nav_selector(page) -> str:
@@ -1255,7 +1579,7 @@ def _opener_label(clicks: list) -> str:
 async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, follow_links: bool = True,
                  open_by_clicking: list = None, login_url: str = None, open_each: list = None,
                  deadline: float = None, prefer_paths: list = None, share_time: bool = False,
-                 progress: dict = None, device: str = None) -> dict:
+                 progress: dict = None, device: str = None, open_create_forms: int = 0) -> dict:
     """progress: filled as the crawl goes - "pages" captured so far and the sign-in's "auth" - so a
     caller that has to stop the crawl still has every page it finished."""
     openers = _openers(open_by_clicking, open_each)
@@ -1271,6 +1595,11 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
 
     def time_left_ms() -> int:
         return int((deadline - loop.time()) * 1000)
+
+    # Add / Create / New forms opened on the pages as they are crawled, while signed in: each one opened in a crawl of
+    # its own afterwards signed in again (40 s for two forms on a slow app).
+    forms_left = max(0, min(int(open_create_forms or 0), MAX_CREATE_FORMS))
+    forms_tried: set[str] = set()
 
     base_domain = urlparse(url).netloc
     visited: set[str] = set()
@@ -1354,8 +1683,15 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
                     # A form without a real submit button signs in from a plain button.
                     submit = form.locator("button").filter(has_text=re.compile(
                         r"^\s*(log\s?in|sign\s?in|continue|submit|next)\s*$", re.IGNORECASE))
-                if await submit.count():
-                    await submit.first.click()
+                # A phone's cookie banner spans the screen's bottom and can sit over the button (live on
+                # app.realtyvista.ai at 390 px): the click waited out its 30 s and the crawl stayed signed out.
+                # Enter in the password field submits the same form without touching what covers it.
+                covered = await submit.count() and await submit.first.evaluate(_COVERED_JS)
+                if await submit.count() and not covered:
+                    try:
+                        await submit.first.click(timeout=10_000)
+                    except Exception:
+                        await password_field.press("Enter")
                 else:
                     await password_field.press("Enter")
                 # networkidle alone races the SPA's post-login redirect: there's commonly a brief
@@ -1521,6 +1857,14 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
                 # follow_links=False captures the landing page only - enough for a test of its own
                 # menus, without spending a browser on every page they lead to.
                 links = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)") if follow_links else []
+                if follow_links and pages_data:
+                    # Links found inside menus opened for the capture (a phone's menu, built only once opened, is
+                    # closed again by now): the page's own links no longer hold them.
+                    links += [loc["href"] for loc in pages_data[-1].get("locators", [])
+                              if loc.get("openedBy") and loc.get("href")]
+                if forms_left and not openers and time_left_ms() > CREATE_FORM_MIN_LEFT_MS:
+                    forms_left -= await _open_create_forms(page, current_url, pending, forms_left, forms_tried,
+                                                           pages_data, hosted, time_left_ms, deadline)
                 if (follow_links and len(visited) + len(queue) < max_pages
                         and asyncio.get_running_loop().time() < deadline):
                     try:
