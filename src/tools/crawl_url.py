@@ -83,6 +83,103 @@ NAV_ITEM_SELECTOR = ", ".join(
 NAV_SKIP = re.compile(r"(?i)\b(log\s?out|sign\s?out|delete|remove|archive|reset|clear|disconnect|deactivate|uninstall"
                       r"|collapse|expand|toggle|theme|dark mode|light mode|language"
                       r"|submit|send|save|confirm|pay|purchase|buy|checkout|close|cancel|dismiss)\b")
+# Page-script helpers that also see inside open shadow roots (web components). document.querySelectorAll,
+# closest, elementFromPoint and body.innerText stop at a shadow boundary; Playwright's CSS locators don't.
+# The same text is ShadowDom.PRELUDE in testbotsai-backend: change both together.
+_DEEP_DOM_JS = r"""
+const MAX_ROOTS = 200;
+// Open shadow roots under start (start's own first), in page order.
+const deepRoots = (start = document) => {
+  const roots = [];
+  const walk = (root) => {
+    if (roots.length >= MAX_ROOTS) return;
+    roots.push(root);
+    for (const e of root.querySelectorAll('*')) if (e.shadowRoot) walk(e.shadowRoot);
+  };
+  if (start.shadowRoot) walk(start.shadowRoot);
+  walk(start);
+  return roots;
+};
+// Elements matching sel in page order, each host's shadow content right after the host.
+// Without any shadow root this is the plain querySelectorAll, so ordinary pages behave as before.
+const deepAll = (sel, start = document) => {
+  const roots = deepRoots(start);
+  if (roots.length === 1) return [...start.querySelectorAll(sel)];
+  const out = [];
+  let count = 0;
+  const walk = (root) => {
+    if (++count > MAX_ROOTS) return;
+    for (const e of root.querySelectorAll('*')) {
+      if (e.matches(sel)) out.push(e);
+      if (e.shadowRoot) walk(e.shadowRoot);
+    }
+  };
+  if (start.shadowRoot) walk(start.shadowRoot);
+  walk(start);
+  return out;
+};
+const deepOne = (sel, start = document) => {
+  const roots = deepRoots(start);
+  if (roots.length === 1) return start.querySelector(sel);
+  return deepAll(sel, start)[0] || null;
+};
+// In the order Playwright's CSS engine returns them -- each root's own matches, then its shadow
+// roots' -- so an index from here is the right page.locator(sel).nth(index).
+const locatorOrder = (sel) => {
+  const out = [];
+  let count = 0;
+  const query = (root) => {
+    if (++count > MAX_ROOTS) return;
+    out.push(...root.querySelectorAll(sel));
+    for (const e of root.querySelectorAll('*')) if (e.shadowRoot) query(e.shadowRoot);
+  };
+  query(document);
+  return out;
+};
+// Light-DOM parent, or the host when leaving a shadow root.
+const deepParent = (e) => e.parentElement
+  || (e.parentNode instanceof ShadowRoot ? e.parentNode.host : null);
+// As rendered: a slotted element sits in its slot. For section titles, not form membership.
+const flatParent = (e) => e.assignedSlot || deepParent(e);
+const deepClosest = (e, sel) => {
+  for (let n = e; n; n = deepParent(n)) if (n.matches && n.matches(sel)) return n;
+  return null;
+};
+const deepFromPoint = (x, y) => {
+  let e = document.elementFromPoint(x, y);
+  while (e && e.shadowRoot) {
+    const inner = e.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === e) break;
+    e = inner;
+  }
+  return e;
+};
+// Text a component's control shows through its slots (<x-button>Publish</x-button> renders
+// <button><slot></slot></button>, whose own text is empty).
+const slottedText = (e) => [...e.querySelectorAll('slot')]
+  .map((s) => s.assignedNodes({flatten: true}).map((n) => n.textContent || '').join(' ')).join(' ')
+  .replace(/\s+/g, ' ').trim();
+// The page's visible text, shadow content included.
+const deepText = () => {
+  const parts = [(document.body && document.body.innerText) || ''];
+  for (const root of deepRoots().slice(1)) {
+    for (const c of root.children) if (c.innerText) parts.push(c.innerText);
+  }
+  return parts.join('\n');
+};
+// Visible components whose content no script can read (most likely a closed shadow root).
+const closedHosts = () => deepAll('*').filter((e) => e.localName.includes('-') && !e.shadowRoot
+  && customElements.get(e.localName) && e.getBoundingClientRect().height > 0
+  && !(e.innerText || '').trim()).map((e) => e.localName);
+"""
+
+
+def _deep(script: str) -> str:
+    """`script` with _DEEP_DOM_JS in scope; evaluates to the same function or value as before."""
+    body = script.strip().rstrip(";")
+    return "(() => {\n" + _DEEP_DOM_JS + "return (\n" + body + "\n);\n})()"
+
+
 # A control drawn as a plain element with a pointer cursor - React Native Web renders every button,
 # menu item and card that way, with no <a>, <button> or role. Marked by _MARK_PRESSABLES_JS: the
 # outermost such element carrying readable text, outside any real control.
@@ -90,17 +187,17 @@ PRESSABLE_SELECTOR = "[data-crawl-pressable]"
 # Clicked only to find pages: a pressable named like an action could create, buy or send something.
 PRESSABLE_ACTION_SKIP = re.compile(r"(?i)\b(add|create|new|save|submit|buy|pay|checkout|send|invite|book|confirm"
                                    r"|approve|reject|cancel|apply|sign\s?up|upgrade|subscribe|edit|update|upload)\b")
-_MARK_PRESSABLES_JS = r"""(MAX) => {
-  document.querySelectorAll('[data-crawl-pressable]').forEach(e => e.removeAttribute('data-crawl-pressable'));
+_MARK_PRESSABLES_JS = _deep(r"""(MAX) => {
+  deepAll('[data-crawl-pressable]').forEach(e => e.removeAttribute('data-crawl-pressable'));
   const CONTROL = 'a, button, input, select, textarea, label, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [onclick]';
-  const all = document.querySelectorAll('div, span, li, p');
+  const all = deepAll('div, span, li, p');
   if (all.length > 6000) return 0;
   let marked = 0;
   for (const el of all) {
     if (getComputedStyle(el).cursor !== 'pointer') continue;
-    const parent = el.parentElement;
+    const parent = deepParent(el);
     if (parent && getComputedStyle(parent).cursor === 'pointer') continue;
-    if (el.closest(CONTROL)) continue;
+    if (deepClosest(el, CONTROL)) continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
     const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
@@ -109,7 +206,7 @@ _MARK_PRESSABLES_JS = r"""(MAX) => {
     marked++;
   }
   return marked;
-}"""
+}""")
 # The items of a menu a navigation button opened - often rendered outside the navigation itself.
 # What a navigation button opens in place: a menu, or a sheet or drawer drawn as a dialog (a phone's "More"
 # sheet holds plain buttons, not menu items).
@@ -144,31 +241,31 @@ LOGIN_FORM_RENDER_TIMEOUT = 10_000  # ms: how long a credentialed crawl waits fo
 # username field sits with it - in its <form>, or within a few enclosing elements when there is no
 # form. A lone password-type box is something else: an API page's "Bearer token" field was taken
 # for the login password, so the crawl typed the credentials into it and never signed in.
-_MARK_LOGIN_FORM_JS = """() => {
+_MARK_LOGIN_FORM_JS = _deep("""() => {
   const visible = el => !!el && el.offsetParent !== null;
   const userish = el => visible(el) && el.type !== 'password' && (el.type === 'email' ||
     /user|email|e-mail|login|account|mobile|phone/i.test([el.name, el.id, el.placeholder,
       el.autocomplete, el.getAttribute('aria-label')].join(' ')));
-  document.querySelectorAll('[data-crawl-login]').forEach(el => el.removeAttribute('data-crawl-login'));
-  for (const pw of document.querySelectorAll('input[type=password]')) {
+  deepAll('[data-crawl-login]').forEach(el => el.removeAttribute('data-crawl-login'));
+  for (const pw of deepAll('input[type=password]')) {
     if (!visible(pw)) continue;
-    let scope = pw.closest('form');
-    if (!scope || ![...scope.querySelectorAll('input')].some(userish)) {
+    let scope = deepClosest(pw, 'form');
+    if (!scope || !deepAll('input', scope).some(userish)) {
       scope = null;
-      let node = pw.parentElement;
-      for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
-        if ([...node.querySelectorAll('input')].some(userish)) { scope = node; break; }
+      let node = deepParent(pw);
+      for (let depth = 0; node && depth < 6; depth++, node = deepParent(node)) {
+        if (deepAll('input', node).some(userish)) { scope = node; break; }
       }
     }
     if (!scope) continue;
     pw.setAttribute('data-crawl-login', 'password');
     scope.setAttribute('data-crawl-login', 'form');
-    const user = [...scope.querySelectorAll('input')].find(userish);
+    const user = deepAll('input', scope).find(userish);
     if (user) user.setAttribute('data-crawl-login', 'username');
     return true;
   }
   return false;
-}"""
+}""")
 
 # The control that opens a sign-in form kept behind it - a button that opens a dialog, or a link to
 # a sign-in page, often in a new tab. Exact wording only, so "Sign up" or "Log in with Google" is
@@ -249,12 +346,12 @@ async def _submit_near(page, field) -> None:
 
 # True when something else (a cookie banner, a chat bubble) is on top of the element's centre once it is scrolled
 # into view: a click there lands on that instead.
-_COVERED_JS = """el => {
+_COVERED_JS = _deep("""el => {
   el.scrollIntoView({block: 'center'});
   const r = el.getBoundingClientRect();
-  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  const top = deepFromPoint(r.left + r.width / 2, r.top + r.height / 2);
   return !!top && top !== el && !el.contains(top);
-}"""
+}""")
 
 
 async def _otp_sign_in(page, credentials: dict) -> str | None:
@@ -367,9 +464,9 @@ class _PendingRequests:
         return any(now - started < LONG_LIVED_REQUEST_MS / 1000 for started in self._started.values())
 
 
-_VISIBLE_CONTROLS_JS = """() => [...document.querySelectorAll(
+_VISIBLE_CONTROLS_JS = _deep("""() => [...deepAll(
     'a[href], button, input, select, textarea, [role=button], [role=link], [role=menuitem], [role=tab]')]
-  .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length"""
+  .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length""")
 
 
 async def _wait_for_content(page, pending: _PendingRequests, cap_ms: int = SETTLE_CAP) -> None:
@@ -469,7 +566,7 @@ async def _extract_locators(page: Page) -> list[dict]:
         await page.evaluate(_MARK_PRESSABLES_JS, MAX_LOCATOR_TEXT)
     except Exception:
         pass
-    return await page.evaluate(r"""(MAX_TEXT) => {
+    return await page.evaluate(_deep(r"""(MAX_TEXT) => {
         // Generated by UI libraries per render: Radix (radix-:r11:), React useId (:r5:), MUI, Headless
         // UI, Ember, ExtJS, and ids carrying a counter or hash.
         const GENERATED_ID = /(:|^radix-|^mui-|^react-|^headlessui-|^rc[-_]|^ember\d|^ext-gen|^__|\d{3,}|[0-9a-f]{8,})/i;
@@ -489,6 +586,13 @@ async def _extract_locators(page: Page) -> list[dict]:
         // where one added wrapper shifts every index below it.
         const anchoredXPath = el => {
             if (stableId(el.id)) return `//*[@id="${el.id}"]`;
+            // Inside a shadow root: the host's path, then the element's place among the root's children.
+            // Not a working XPath (none reaches in), only a key that tells copies of a component apart.
+            if (el.parentNode instanceof ShadowRoot) {
+                let at = 0;
+                for (const sib of el.parentNode.children) { if (sib === el) break; if (sib.tagName === el.tagName) at++; }
+                return `${anchoredXPath(el.parentNode.host)}/#shadow-root/${tag(el)}[${at + 1}]`;
+            }
             if (el === document.body || !el.parentNode || el.parentNode.nodeType !== 1) return '/html/body';
             let pos = 0;
             for (const sib of el.parentNode.children) {
@@ -502,7 +606,7 @@ async def _extract_locators(page: Page) -> list[dict]:
         // list item named by that row's leading text, or a dialog, navigation or labelled section.
         const scopes = el => {
             const out = [];
-            const row = el.closest('tr, li, [role="row"], [role="listitem"], article');
+            const row = deepClosest(el, 'tr, li, [role="row"], [role="listitem"], article');
             if (row) {
                 // The row's name is the first cell no other row shares - a type column such as
                 // "Functional" is the same on every row, the bot's name is not.
@@ -515,7 +619,7 @@ async def _extract_locators(page: Page) -> list[dict]:
                     out.push(`//${rowTag}[.//*[normalize-space(.)=${lit(key)}]]`);
                 }
             }
-            const region = el.closest('[role="dialog"], [role="alertdialog"], dialog, nav, header, aside, form, [role="navigation"], [role="menu"], [role="tablist"], [role="toolbar"], section[aria-label]');
+            const region = deepClosest(el, '[role="dialog"], [role="alertdialog"], dialog, nav, header, aside, form, [role="navigation"], [role="menu"], [role="tablist"], [role="toolbar"], section[aria-label]');
             if (region) {
                 if (stableId(region.id)) out.push(`//*[@id="${region.id}"]`);
                 else if (region.getAttribute('aria-label')) out.push(`//*[@aria-label=${lit(region.getAttribute('aria-label'))}]`);
@@ -530,7 +634,7 @@ async def _extract_locators(page: Page) -> list[dict]:
         const FIELD_BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
         const fieldRules = (el, t, label) => {
             if (!/^(input|select|textarea)$/.test(t) && !/^(combobox|textbox)$/.test(el.getAttribute('role') || '')) return null;
-            const box = (el.closest(FIELD_BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+            const box = (deepClosest(el, FIELD_BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })());
             const boxLabel = box ? box.querySelector('label') : null;
             const marked = /\*\s*$|^\s*\*/.test(label || '') || /\*/.test(boxLabel ? boxLabel.textContent : '')
                 || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i], abbr[title="required" i], [aria-label="required" i]'));
@@ -555,8 +659,8 @@ async def _extract_locators(page: Page) -> list[dict]:
         // when a test acts on the record it added. A menu's own items are not rows.
         const rowTemplate = (el, t) => {
             if (/^(input|select|textarea)$/.test(t)) return null;
-            const row = el.closest('tr, [role="row"], li, [role="listitem"]');
-            if (!row || row.closest('nav, header, [role="navigation"], [role="menu"], [role="menubar"], [role="tablist"]')) return null;
+            const row = deepClosest(el, 'tr, [role="row"], li, [role="listitem"]');
+            if (!row || deepClosest(row, 'nav, header, [role="navigation"], [role="menu"], [role="menubar"], [role="tablist"]')) return null;
             const siblings = row.parentElement ? [...row.parentElement.children].filter(r => r.tagName === row.tagName) : [];
             if (siblings.length < 2) return null;
             // A row holds a record and its controls; an item that is only this control is a menu entry.
@@ -572,7 +676,7 @@ async def _extract_locators(page: Page) -> list[dict]:
         };
 
         const elements = [];
-        document.querySelectorAll(
+        deepAll(
             'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="combobox"], [onclick], [data-crawl-pressable]'
         ).forEach((el) => {
             const rect = el.getBoundingClientRect();
@@ -612,6 +716,28 @@ async def _extract_locators(page: Page) -> list[dict]:
             if (classes.length) add('css', t + '.' + classes.map(c => CSS.escape(c)).join('.'), 'class');
             const positional = anchoredXPath(el);
             add('xpath', positional, 'position');
+            // Inside a shadow root XPath finds nothing: Playwright selectors instead -- the element's own
+            // CSS, scoped under its nearest named ancestor, by role and name, and last by position among
+            // the CSS's matches (fragile, like a positional XPath).
+            const inShadow = el.getRootNode() instanceof ShadowRoot;
+            if (inShadow) {
+                const own = candidates.filter(c => c.locateBy === 'css');
+                candidates.length = 0;
+                candidates.push(...own);
+                const base = own.length ? own[0].locatorValue : t;
+                for (let a = deepParent(el); a && a !== document.body; a = deepParent(a)) {
+                    const anchor = stableId(a.id) ? '#' + CSS.escape(a.id)
+                        : a.getAttribute('data-testid') ? attr('data-testid', a.getAttribute('data-testid'))
+                        : a.getAttribute('aria-label') ? attr('aria-label', a.getAttribute('aria-label')) : null;
+                    if (anchor) { add('css', anchor + ' >> ' + base, 'scoped'); break; }
+                }
+                const role = el.getAttribute('role') || (t === 'a' && el.hasAttribute('href') ? 'link'
+                    : t === 'button' || /^(submit|button|reset)$/i.test(el.getAttribute('type') || '') ? 'button' : null);
+                const name = clean(el.getAttribute('aria-label') || el.innerText || slottedText(el));
+                if (role && name && name.length <= MAX_TEXT) add('css', `role=${role}[name=${JSON.stringify(name)}]`, 'role');
+                const matches = locatorOrder(base);
+                if (matches.length > 1 && matches.includes(el)) add('css', base + ' >> nth=' + matches.indexOf(el), 'position');
+            }
 
             elements.push({
                 // A pressable <div> is a button to whoever reads this; its locators still name the real tag.
@@ -624,7 +750,7 @@ async def _extract_locators(page: Page) -> list[dict]:
                 // nothing. Both are returned so the caller can pick, and textTransform names
                 // the reason when they disagree.
                 // A checkbox's or radio's value is "on" unless set: never what it is called.
-                text: (el.innerText || (/^(checkbox|radio)$/i.test(el.type || '') ? '' : el.value) || '').trim().slice(0, 100),
+                text: (el.innerText || (/^(checkbox|radio)$/i.test(el.type || '') ? '' : el.value) || slottedText(el) || '').trim().slice(0, 100),
                 textContent: (el.textContent || '').trim().slice(0, 100),
                 textTransform: (function () {
                     var tt = getComputedStyle(el).textTransform;
@@ -636,23 +762,24 @@ async def _extract_locators(page: Page) -> list[dict]:
                 // check the page it opens instead of guessing from the link's text. A button wrapped in a
                 // link goes where the link goes.
                 href: (function () {
-                    var a = el.closest('a[href]');
+                    var a = deepClosest(el, 'a[href]');
                     return a && a.getAttribute('href') ? a.href : null;
                 })(),
                 placeholder: el.getAttribute('placeholder') || null,
                 label: label || null,
-                inDialog: !!el.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open]'),
+                inDialog: !!deepClosest(el, '[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open]'),
                 id: el.id || null,
                 name: el.getAttribute('name') || null,
                 // Kept as the raw position for de-duplication across menu expansions.
                 xpath: positional,
+                ...(inShadow ? { inShadow: true } : {}),
                 candidates: candidates,
                 ...(function () { const r = fieldRules(el, t, label); return r ? { rules: r } : {}; })(),
                 ...(function () { const r = rowTemplate(el, t); return r ? { rowTemplate: r } : {}; })(),
             });
         });
         return elements;
-    }""", MAX_LOCATOR_TEXT)
+    }"""), MAX_LOCATOR_TEXT)
 
 
 async def _count_matches(page: Page, selector: str, *, is_xpath: bool = False) -> int:
@@ -795,7 +922,7 @@ async def _validate_locators(page: Page, locators: list[dict], deadline: float =
                              for c in unique]
         loc["css"] = next((c["locatorValue"] for c in unique if c["locateBy"] == "css"), None)
         loc["xpath"] = next((c["locatorValue"] for c in unique if c["locateBy"] == "xpath"), None)
-        if positional and positional != loc["xpath"]:
+        if positional and positional != loc["xpath"] and not loc.get("inShadow"):
             loc["positionalXpath"] = positional
         if loc["css"] is None:
             # Explicit so a caller assembling locationStrategies never promotes it to primary.
@@ -885,20 +1012,20 @@ def _log_url(url: str) -> str:
 
 # Dialogs and panels open over the page on arrival - a welcome tour, a help panel, a cookie banner.
 # Each is reported with its close control's label, if it has one.
-_OPEN_OVERLAYS_JS = r"""() => {
+_OPEN_OVERLAYS_JS = _deep(r"""() => {
   const shown = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const closer = /^(\u00d7|x|close|dismiss|got it|skip|skip tour|no thanks|maybe later|ok|accept|accept all)$/i;
-  return [...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal="true"],dialog[open]')]
+  return [...deepAll('[role=dialog],[role=alertdialog],[aria-modal="true"],dialog[open]')]
     .filter(shown).map(e => {
       const label = e.getAttribute('aria-labelledby');
-      const title = ((label && document.getElementById(label)?.innerText) ||
+      const title = ((label && e.getRootNode().getElementById(label)?.innerText) ||
                      e.querySelector('h1,h2,h3,h4')?.innerText || '').trim().split('\n')[0].slice(0, 80);
       const close = [...e.querySelectorAll('button,[role=button],a')].filter(shown).find(b =>
         /close|dismiss/i.test(b.getAttribute('aria-label') || '') || closer.test((b.innerText || '').trim()));
       return { title, close: close ? ((close.innerText || '').trim() || close.getAttribute('aria-label')) : null };
     });
-}"""
+}""")
 
 
 def _overlay_watch_left(loaded_at: float) -> int:
@@ -989,54 +1116,54 @@ FORM_PROBE_WAIT_MS = 400
 FORM_PROBE_BUDGET_S = 5  # per page: a crawl's pages share one time budget
 # A form that makes a record: one with a required field. A list's search and filter bar has none, and
 # opening each of its dropdowns only spent the crawl's time (27 s -> 45 s on an HR app's employee list).
-_HAS_DATA_FORM_JS = r"""() => [...document.querySelectorAll('form, [role="dialog"]')].some(f =>
+_HAS_DATA_FORM_JS = _deep(r"""() => [...deepAll('form, [role="dialog"]')].some(f =>
   f.querySelector('[required], [aria-required="true"], .ant-form-item-required, .required')
-  || [...f.querySelectorAll('label')].some(l => /\*/.test(l.textContent || '')))"""
+  || [...f.querySelectorAll('label')].some(l => /\*/.test(l.textContent || '')))""")
 # The dropdowns of a form or dialog that draw their own list (antd, MUI, react-select): the choices
 # exist only while it is open.
 _FORM_DROPDOWNS = ('form [role="combobox"], [role="dialog"] [role="combobox"], '
                    'form [aria-haspopup="listbox"], [role="dialog"] [aria-haspopup="listbox"]')
-_OPEN_OPTIONS_JS = r"""(MAX) => [...document.querySelectorAll('[role="option"]')]
+_OPEN_OPTIONS_JS = _deep(r"""(MAX) => [...deepAll('[role="option"]')]
     .filter(o => { const r = o.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
     .map(o => (o.innerText || o.textContent || '').replace(/\s+/g, ' ').trim())
-    .filter(t => t && t.length <= MAX).slice(0, 20)"""
+    .filter(t => t && t.length <= MAX).slice(0, 20)""")
 # Each empty required field of a form is focused and left, typing nothing, so a form that checks a
 # field when it is left shows its own message ("Name is required"). The message is put on the field
 # for the capture to read.
-_TOUCH_REQUIRED_JS = r"""() => {
+_TOUCH_REQUIRED_JS = _deep(r"""() => {
   const BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
   const ERRORS = '[role="alert"], .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, .invalid-feedback, .error-message, .field-error, [class*="error"]:not(input):not(textarea):not(select)';
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-  const fields = [...document.querySelectorAll('form input, form textarea, [role="dialog"] input, [role="dialog"] textarea')].filter(el => {
+  const fields = [...deepAll('form input, form textarea, [role="dialog"] input, [role="dialog"] textarea')].filter(el => {
     if (/^(hidden|checkbox|radio|file|submit|button|image|reset|password)$/i.test(el.type) || el.value) return false;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return false;
-    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const box = (deepClosest(el, BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })());
     const label = (el.labels && el.labels[0] ? el.labels[0].textContent : '') + (box && box.querySelector('label') ? box.querySelector('label').textContent : '');
     return el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(label)
       || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i]'));
   }).slice(0, 15);
   const messageOf = el => {
     const ids = (el.getAttribute('aria-describedby') || '') + ' ' + (el.getAttribute('aria-errormessage') || '');
-    const described = ids.split(/\s+/).filter(Boolean).map(id => document.getElementById(id)).filter(Boolean)
+    const described = ids.split(/\s+/).filter(Boolean).map(id => el.getRootNode().getElementById(id)).filter(Boolean)
       .map(n => clean(n.textContent)).filter(Boolean).join(' ');
-    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const box = (deepClosest(el, BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })());
     const shown = box ? [...box.querySelectorAll(ERRORS)].map(n => clean(n.textContent)).filter(t => t && t.length <= 120).join(' ') : '';
     return clean(described + ' ' + shown);
   };
   const before = fields.map(messageOf);
   for (const el of fields) { try { el.focus(); el.blur(); } catch (e) {} }
   return { count: fields.length, before };
-}"""
-_READ_REQUIRED_MESSAGES_JS = r"""(before) => {
+}""")
+_READ_REQUIRED_MESSAGES_JS = _deep(r"""(before) => {
   const BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
   const ERRORS = '[role="alert"], .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, .invalid-feedback, .error-message, .field-error, [class*="error"]:not(input):not(textarea):not(select)';
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-  const fields = [...document.querySelectorAll('form input, form textarea, [role="dialog"] input, [role="dialog"] textarea')].filter(el => {
+  const fields = [...deepAll('form input, form textarea, [role="dialog"] input, [role="dialog"] textarea')].filter(el => {
     if (/^(hidden|checkbox|radio|file|submit|button|image|reset|password)$/i.test(el.type) || el.value) return false;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return false;
-    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const box = (deepClosest(el, BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })());
     const label = (el.labels && el.labels[0] ? el.labels[0].textContent : '') + (box && box.querySelector('label') ? box.querySelector('label').textContent : '');
     return el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(label)
       || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i]'));
@@ -1044,16 +1171,16 @@ _READ_REQUIRED_MESSAGES_JS = r"""(before) => {
   let found = 0;
   fields.forEach((el, i) => {
     const ids = (el.getAttribute('aria-describedby') || '') + ' ' + (el.getAttribute('aria-errormessage') || '');
-    const described = ids.split(/\s+/).filter(Boolean).map(id => document.getElementById(id)).filter(Boolean)
+    const described = ids.split(/\s+/).filter(Boolean).map(id => el.getRootNode().getElementById(id)).filter(Boolean)
       .map(n => clean(n.textContent)).filter(Boolean).join(' ');
-    const box = (el.closest(BOX) || (() => { let n = el.parentElement; for (let i = 0; n && i < 4; i++, n = n.parentElement) { if (n.querySelector('label')) return n; } return null; })());
+    const box = (deepClosest(el, BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })());
     const shown = box ? [...box.querySelectorAll(ERRORS)].map(n => clean(n.textContent)).filter(t => t && t.length <= 120).join(' ') : '';
     const now = clean(described + ' ' + shown);
     // Only a message the leaving brought up: helper text that was always there is not an error.
     if (now && now !== (before[i] || '') && now.length <= 160) { el.setAttribute('data-crawl-error', now); found++; }
   });
   return found;
-}"""
+}""")
 
 
 async def _probe_form(page, opened: bool = False) -> dict:
@@ -1086,8 +1213,8 @@ async def _probe_form(page, opened: bool = False) -> dict:
                 # Escape closes the list without choosing. Inside a dialog it can close the dialog too, so
                 # there Tab leaves the list instead (some lists take the highlighted choice on Tab - a
                 # value in the open form only, never saved).
-                in_dialog = await dropdown.evaluate(
-                    "el => !!el.closest('[role=dialog], [role=alertdialog], [aria-modal=true], dialog')")
+                in_dialog = await dropdown.evaluate(_deep(
+                    "el => !!deepClosest(el, '[role=dialog], [role=alertdialog], [aria-modal=true], dialog')"))
                 await page.keyboard.press("Tab" if in_dialog else "Escape")
                 await page.wait_for_timeout(150)
                 if options:
@@ -1154,11 +1281,11 @@ async def _capture_page(page, final_url: str = None, opened: bool = False,
     }
 
 
-_NOT_FOUND_JS = r"""() => {
-    const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().toLowerCase();
+_NOT_FOUND_JS = _deep(r"""() => {
+    const text = (deepText() || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const title = (document.title || '').toLowerCase();
     return { text: text.slice(0, 400), title, length: text.length };
-}"""
+}""")
 
 
 async def _looks_not_found(page, valid_count: int) -> bool:
@@ -1244,12 +1371,12 @@ async def _expand_navigation(page, seen: set, deadline: float = None) -> tuple[d
 # it is opened: until then the page holds no link to any other page, and the crawl stopped at the first one.
 PHONE_MENU_MAX_WIDTH = 1024  # px: wider than this is a desktop layout, its navigation already shown
 PHONE_MENU_TOP = 160  # px: the menu button sits in the top bar
-_PHONE_MENU_BUTTON_JS = r"""(TOP) => {
+_PHONE_MENU_BUTTON_JS = _deep(r"""(TOP) => {
   const NAMED = /\b(menu|navigation|nav|sidebar|drawer|hamburger)\b|☰|≡/i;
   const seen = new Set();
   const pick = [];
-  for (const el of document.querySelectorAll('button, [role="button"], a:not([href]), [aria-controls], [aria-haspopup]')) {
-    if (seen.has(el) || el.closest('form, [role="dialog"]')) continue;
+  for (const el of deepAll('button, [role="button"], a:not([href]), [aria-controls], [aria-haspopup]')) {
+    if (seen.has(el) || deepClosest(el, 'form, [role="dialog"]')) continue;
     seen.add(el);
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height || r.top > TOP || r.width > 96) continue;
@@ -1267,7 +1394,7 @@ _PHONE_MENU_BUTTON_JS = r"""(TOP) => {
   const el = pick[0].el;
   el.setAttribute('data-crawl-phone-menu', 'true');
   return (el.getAttribute('aria-label') || el.getAttribute('title') || (el.innerText || '').trim() || 'Menu').slice(0, 60);
-}"""
+}""")
 
 
 async def _open_phone_menu(page, seen: set, revealed: dict, deadline: float = None):
@@ -1318,20 +1445,20 @@ MAX_CREATE_FORMS = 3
 CREATE_FORM_MIN_LEFT_MS = 45_000
 # A control that opens a form to add a record: "Add Prospect", "+ New Doc", "Create Application". Never one whose
 # words after the verb name no record ("Add to cart", "New tab", "Add filter").
-_CREATE_CONTROLS_JS = r"""() => {
+_CREATE_CONTROLS_JS = _deep(r"""() => {
   const CREATE = /^\s*\+?\s*(?:create|add|new)\b\s*(.*)$/i;
   const NOT_A_FORM = /^(?:to\b|tab\b|window\b|filter|comment\b|row\b|column\b|widget\b)/i;
   const found = [];
-  for (const el of document.querySelectorAll('button, [role="button"], a')) {
+  for (const el of deepAll('button, [role="button"], a')) {
     const r = el.getBoundingClientRect();
-    if (!r.width || !r.height || el.closest('form') && (el.type === 'submit' || el.type === 'image')) continue;
+    if (!r.width || !r.height || deepClosest(el, 'form') && (el.type === 'submit' || el.type === 'image')) continue;
     const text = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
     const m = text.length <= 40 ? CREATE.exec(text) : null;
     if (!m || NOT_A_FORM.test(m[1]) || found.includes(text)) continue;
     found.push(text);
   }
   return found;
-}"""
+}""")
 
 
 async def _open_create_forms(page, page_url: str, pending, limit: int, tried: set, pages_data: list, hosted: bool,
