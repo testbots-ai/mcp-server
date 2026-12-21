@@ -1,0 +1,397 @@
+name: "Security Scans"
+
+# Manual security scans (Gitleaks / Snyk / Trivy).
+# Adapted from ahq-asset-services/.github/workflows/security-scans.yml for this
+# Python 3.11 + uv project. Actions are pinned to commit SHAs (supply-chain safety).
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to scan"
+        required: true
+        default: "main"
+      scan_type:
+        description: "Select scan type"
+        required: true
+        type: choice
+        options:
+          - gitleaks
+          - snyk
+          - trivy
+          - all
+
+permissions:
+  contents: read
+
+env:
+  ECR_REPOSITORY: ahq-mcp-server
+  AWS_REGION: us-east-2
+  SNYK_ORG: my-org
+
+jobs:
+########################################
+# GITLEAKS SCAN
+########################################
+  gitleaks-scan:
+    if: ${{ inputs.scan_type == 'gitleaks' || inputs.scan_type == 'all' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Get project version
+        id: project_version
+        run: |
+          version=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Run Gitleaks Secret Scan
+        id: gitleaks_scan
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+      - name: Generate human-readable Gitleaks report
+        if: always()
+        run: |
+          mkdir -p gitleaks-reports
+          JSON_REPORT="results.sarif"   # default output file of the action
+          TXT_REPORT="gitleaks-reports/${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-gitleaks-report.txt"
+
+          echo "Project: ${{ github.event.repository.name }}" > "$TXT_REPORT"
+          echo "Version: ${{ steps.project_version.outputs.version }}" >> "$TXT_REPORT"
+          echo "Timestamp: $(TZ=Asia/Kolkata date)" >> "$TXT_REPORT"
+          echo "========================================" >> "$TXT_REPORT"
+
+          if [ -f "$JSON_REPORT" ] && [ -s "$JSON_REPORT" ]; then
+            echo "🔍 Parsing Gitleaks findings..."
+            jq -r '.runs[].results[] | "File: \(.locations[0].physicalLocation.artifactLocation.uri)\nRule: \(.ruleId)\nMessage: \(.message.text)\n------------------------"' "$JSON_REPORT" >> "$TXT_REPORT" || echo "No findings could be parsed." >> "$TXT_REPORT"
+          else
+            echo "✅ No Gitleaks findings or no SARIF report file found." >> "$TXT_REPORT"
+          fi
+
+          echo "✅ Gitleaks text report generated at $TXT_REPORT"
+
+      - name: Display Gitleaks Report Summary
+        if: always()
+        run: |
+          echo "=============================="
+          echo "📄 GITLEAKS REPORT SUMMARY"
+          echo "=============================="
+          cat "gitleaks-reports/${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-gitleaks-report.txt" || echo "No text report found."
+          echo "=============================="
+
+      - name: Upload Gitleaks Reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-gitleaks-reports"
+          path: |
+            results.sarif
+            gitleaks-reports/${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-gitleaks-report.txt
+          if-no-files-found: ignore
+          retention-days: 2
+
+########################################
+# SNYK SCAN
+########################################
+  snyk-scan:
+    if: ${{ inputs.scan_type == 'snyk' || inputs.scan_type == 'all' }}
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (from uv.lock) for Snyk
+        run: |
+          python -m pip install --upgrade pip uv
+          uv export --frozen --no-dev --no-hashes --no-emit-project --format requirements-txt -o requirements-snyk.txt
+          pip install -r requirements-snyk.txt
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_GITHUB_ACTION }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_GITHUB_ACTION }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+
+      - name: Install snyk-to-html
+        run: npm install -g snyk-to-html
+
+      - name: Configure Snyk Organization
+        run: snyk config set org="${SNYK_ORG}"
+
+      - name: Get latest ECR image tag
+        id: latest_tag
+        run: |
+          echo "Fetching latest tag for repo: $ECR_REPOSITORY"
+          tags=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --region "$AWS_REGION" \
+            --query 'sort_by(imageDetails,& imagePushedAt)[-1].imageTags' \
+            --output text)
+
+          if [ -z "$tags" ] || [ "$tags" = "None" ]; then
+            echo "No tags found in ECR for repo $ECR_REPOSITORY"
+            exit 1
+          fi
+
+          IFS=$'\t' read -r -a tags_array <<< "$tags"
+          tag=""
+          for t in "${tags_array[@]}"; do
+            if [[ "$t" =~ ^[0-9]+$ ]]; then
+              tag=$t
+              break
+            fi
+          done
+
+          if [ -z "$tag" ]; then
+            tag=${tags_array[0]}
+          fi
+
+          echo "Latest tag detected: $tag"
+          echo "LATEST_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Run Snyk Code (SAST) Scan - Show in logs
+        run: |
+          echo "🔍 Running Snyk Code (SAST) scan..."
+          snyk code test --severity-threshold=low || true
+          echo "✅ Completed Snyk Code (SAST) scan."
+
+      - name: Run Snyk Code (SAST) Scan - Generate HTML Report
+        run: |
+          mkdir -p snyk-reports
+          snyk code test --json > "snyk-reports/${ECR_REPOSITORY}-code-snyk-report.json" || true
+          snyk-to-html -i "snyk-reports/${ECR_REPOSITORY}-code-snyk-report.json" \
+                       -o "snyk-reports/${ECR_REPOSITORY}-code-snyk-report.html" || true
+          echo "HTML report created."
+
+      - name: Upload Snyk Code (SAST) HTML Report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "code-snyk-html-report"
+          path: snyk-reports/${{ env.ECR_REPOSITORY }}-code-snyk-report.html
+          if-no-files-found: warn
+          retention-days: 2
+
+      - name: Run Snyk IaC Scan - Show in logs
+        run: |
+          echo "🔍 Running Snyk Infrastructure as Code (IaC) scan..."
+          snyk iac test --severity-threshold=low || true
+          echo "✅ Completed Snyk IaC scan."
+
+      - name: Run Snyk IaC Scan - Generate HTML Report
+        run: |
+          mkdir -p snyk-reports
+          snyk iac test --json > "snyk-reports/${ECR_REPOSITORY}-iac-snyk-report.json" || true
+          snyk-to-html -i "snyk-reports/${ECR_REPOSITORY}-iac-snyk-report.json" \
+                       -o "snyk-reports/${ECR_REPOSITORY}-iac-snyk-report.html" || true
+
+      - name: Upload Snyk IaC HTML Report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "iac-snyk-html-report"
+          path: snyk-reports/${{ env.ECR_REPOSITORY }}-iac-snyk-report.html
+          if-no-files-found: warn
+          retention-days: 2
+
+      - name: Run Snyk Repository Scan (show in logs)
+        run: |
+          echo "🔍 Running Snyk dependency scan for repository..."
+          snyk test --file=requirements-snyk.txt --package-manager=pip --command=python --severity-threshold=low || true
+          echo "✅ Completed Snyk dependency scan."
+
+      - name: Run Snyk Repository Scan (generate HTML report)
+        run: |
+          mkdir -p snyk-reports
+          snyk test --file=requirements-snyk.txt --package-manager=pip --command=python --json > snyk-reports/repo-snyk-report.json || true
+          snyk-to-html \
+            -i snyk-reports/repo-snyk-report.json \
+            -o snyk-reports/repo-snyk-report.html || true
+
+      - name: Upload Snyk Repository HTML Report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "repo-snyk-html-report"
+          path: snyk-reports/repo-snyk-report.html
+          if-no-files-found: warn
+          retention-days: 2
+
+      - name: Run Snyk Container Scan (show in logs)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          full_image="${ECR_REGISTRY}/${ECR_REPOSITORY}:${LATEST_TAG}"
+          echo "🔍 Running Snyk container scan for image: $full_image"
+          snyk container test "$full_image" --file=Dockerfile --severity-threshold=low || true
+          echo "✅ Completed Snyk container scan."
+
+      - name: Run Snyk Container Scan (generate HTML report)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          mkdir -p snyk-reports
+          full_image="${ECR_REGISTRY}/${ECR_REPOSITORY}:${LATEST_TAG}"
+          snyk container test "$full_image" --file=Dockerfile --json \
+            > "snyk-reports/${ECR_REPOSITORY}-container-snyk-report.json" || true
+          snyk-to-html \
+            -i "snyk-reports/${ECR_REPOSITORY}-container-snyk-report.json" \
+            -o "snyk-reports/${ECR_REPOSITORY}-container-snyk-report.html" || true
+
+      - name: Upload Snyk Container HTML Report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "container-snyk-html-report"
+          path: snyk-reports/${{ env.ECR_REPOSITORY }}-container-snyk-report.html
+          if-no-files-found: warn
+          retention-days: 2
+
+########################################
+# TRIVY SCAN
+########################################
+  trivy-scan:
+    if: ${{ inputs.scan_type == 'trivy' || inputs.scan_type == 'all' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+
+      - name: Get project version
+        id: project_version
+        run: |
+          version=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_GITHUB_ACTION }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_GITHUB_ACTION }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Needed so Trivy can pull the private ECR image (missing in the source workflow)
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2
+
+      - name: Get latest ECR image tag
+        id: latest_tag
+        run: |
+          echo "Fetching latest tag for repo: $ECR_REPOSITORY"
+          tags=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --region "$AWS_REGION" \
+            --query 'sort_by(imageDetails,& imagePushedAt)[-1].imageTags' \
+            --output text)
+
+          if [ -z "$tags" ] || [ "$tags" = "None" ]; then
+            echo "No tags found in ECR for repo $ECR_REPOSITORY"
+            exit 1
+          fi
+
+          IFS=$'\t' read -r -a tags_array <<< "$tags"
+          tag=""
+          for t in "${tags_array[@]}"; do
+            # Prefer numeric tags (build numbers)
+            if [[ "$t" =~ ^[0-9]+$ ]]; then
+              tag=$t
+              break
+            fi
+          done
+
+          # fallback to first tag
+          if [ -z "$tag" ]; then
+            tag=${tags_array[0]}
+          fi
+
+          echo "Latest tag detected: $tag"
+          echo "LATEST_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Trivy FS Scan (show logs)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-ref: .
+          scan-type: fs
+          format: 'table'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          ignore-unfixed: true
+          scanners: 'vuln,misconfig,secret,license'
+          timeout: '45m'
+
+      - name: Trivy FS Scan (generate file)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-ref: .
+          scan-type: fs
+          format: 'table'
+          output: "trivy-${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-repo.txt"
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          ignore-unfixed: true
+          scanners: 'vuln,misconfig,secret,license'
+          timeout: '45m'
+
+      - name: Upload Trivy FS Report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "trivy-${{ github.event.repository.name }}-repo"
+          path: "trivy-${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-repo.txt"
+          retention-days: 2
+
+      - name: Trivy Container Scan (show logs)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.LATEST_TAG }}
+          format: 'table'
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          ignore-unfixed: true
+          scanners: 'vuln,misconfig,secret,license'
+          timeout: '45m'
+
+      - name: Trivy Container Scan (generate file)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.LATEST_TAG }}
+          format: 'table'
+          output: "trivy-container.txt"
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          ignore-unfixed: true
+          scanners: 'vuln,misconfig,secret,license'
+          timeout: '45m'
+
+      - name: Upload Trivy Container Report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: "trivy-container"
+          path: "trivy-container.txt"
+          retention-days: 2
