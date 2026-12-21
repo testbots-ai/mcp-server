@@ -59,6 +59,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
           GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_SUMMARY: "false"   # our own summary step below replaces it
 
       - name: Generate human-readable Gitleaks report
         if: always()
@@ -89,6 +90,53 @@ jobs:
           echo "=============================="
           cat "gitleaks-reports/${{ github.event.repository.name }}-${{ steps.project_version.outputs.version }}-gitleaks-report.txt" || echo "No text report found."
           echo "=============================="
+
+      - name: Write Gitleaks results to GitHub job summary
+        if: always()
+        env:
+          SCAN_OUTCOME: ${{ steps.gitleaks_scan.outcome }}
+          BRANCH: ${{ inputs.branch }}
+          VERSION: ${{ steps.project_version.outputs.version }}
+        run: |
+          SARIF="results.sarif"
+          {
+            echo "## 🔐 Gitleaks Secret Scan"
+            echo ""
+            echo "| Repository | Branch | Version | Scanned at (IST) |"
+            echo "|---|---|---|---|"
+            echo "| ${{ github.event.repository.name }} | \`${BRANCH}\` | ${VERSION} | $(TZ=Asia/Kolkata date '+%d %b %Y %H:%M') |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -s "$SARIF" ]; then
+            count=$(jq '[.runs[].results[]?] | length' "$SARIF")
+          else
+            count=""
+          fi
+
+          if [ -z "$count" ]; then
+            {
+              echo "### ⚠️ Scan did not complete"
+              echo "No Gitleaks report was produced (step outcome: \`${SCAN_OUTCOME}\`)."
+              echo "Check the **Run Gitleaks Secret Scan** step log — a missing \`GITLEAKS_LICENSE\` secret is the usual cause."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$count" -eq 0 ]; then
+            {
+              echo "### ✅ No secrets found"
+              echo "Gitleaks scanned the full git history of \`${BRANCH}\` and found **no leaked secrets**."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### ❌ ${count} potential secret(s) found"
+              echo ""
+              echo "Secret values are not shown here. Rotate any real secret first, then remove it from git history."
+              echo ""
+              echo "| # | Rule | File | Line | Commit | Author | Date |"
+              echo "|---|---|---|---|---|---|---|"
+              jq -r '[.runs[].results[]?] | to_entries[] |
+                "| \(.key + 1) | \(.value.ruleId) | `\(.value.locations[0].physicalLocation.artifactLocation.uri)` | \(.value.locations[0].physicalLocation.region.startLine // "-") | \((.value.partialFingerprints.commitSha // "-")[0:7]) | \(.value.partialFingerprints.author // "-") | \((.value.partialFingerprints.date // "-")[0:10]) |"' "$SARIF"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload Gitleaks Reports
         if: always()
