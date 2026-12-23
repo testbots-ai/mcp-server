@@ -980,11 +980,11 @@ async def crawl_url(url: str, credentials: dict = None, max_pages: int = MAX_PAG
                 # A caller with a budget gets the pages finished in it even when one page hangs: the
                 # crawl only starts a page with time left, but that page can run far past the budget,
                 # and the caller then gave up on the whole crawl - every finished page lost with it.
-                left = max(1.0, deadline - asyncio.get_running_loop().time())
+                left = max(1.0, deadline - asyncio.get_running_loop().time() - RETURN_MARGIN_S)
                 try:
-                    result = await asyncio.wait_for(crawl, timeout=left + OVERRUN_GRACE_S)
+                    result = await asyncio.wait_for(crawl, timeout=left)
                 except asyncio.TimeoutError:
-                    result = _partial_result(progress, round(left + OVERRUN_GRACE_S))
+                    result = _partial_result(progress, round(left))
                     _crawl_log(f"{site}: out of time after {time.monotonic() - asked_at:.0f}s, "
                                f"returning {len(progress.get('pages', []))} page(s) captured so far")
                     return result
@@ -1036,7 +1036,9 @@ def _overlay_watch_left(loaded_at: float) -> int:
     return max(0, OVERLAY_WATCH_FROM_LOAD_MS - elapsed_ms)
 
 
-OVERRUN_GRACE_S = 20  # s past the caller's budget before a crawl is stopped and its finished pages returned
+# s before the caller's budget ends that a crawl still running is stopped and its finished pages returned: the
+# caller stops waiting at its budget, so pages handed back after it are never read.
+RETURN_MARGIN_S = 5
 
 
 def _partial_result(progress: dict, waited_s: int) -> dict:
@@ -1046,7 +1048,7 @@ def _partial_result(progress: dict, waited_s: int) -> dict:
         "pages_crawled": len([p for p in pages if "error" not in p]),
         "total_locators": sum(p.get("total_valid", 0) for p in pages),
         "pages": pages,
-        "not_crawled_note": (f"The crawl was stopped {waited_s}s in, past its time limit, while a page was "
+        "not_crawled_note": (f"The crawl was stopped {waited_s}s in, at its time limit, while a page was "
                              "still loading; these are the pages it had finished."),
     }
     auth = progress.get("auth")
@@ -1443,11 +1445,13 @@ async def _close_phone_menu(page, label: str) -> None:
 # Forms opened by one crawl, and the time a crawl keeps for its pages: a form is only opened with more than this left.
 MAX_CREATE_FORMS = 3
 CREATE_FORM_MIN_LEFT_MS = 45_000
+FORM_CAPTURE_S = 15  # s one opened form's fields are checked in; its fields are checked first
 # A control that opens a form to add a record: "Add Prospect", "+ New Doc", "Create Application". Never one whose
 # words after the verb name no record ("Add to cart", "New tab", "Add filter").
 _CREATE_CONTROLS_JS = _deep(r"""() => {
   const CREATE = /^\s*\+?\s*(?:create|add|new)\b\s*(.*)$/i;
-  const NOT_A_FORM = /^(?:to\b|tab\b|window\b|filter|comment\b|row\b|column\b|widget\b)/i;
+  // A store's "New Arrivals" / "New In" / "New Collection" is a page of products, not a form.
+  const NOT_A_FORM = /^(?:to\b|tab\b|window\b|filter|comment\b|row\b|column\b|widget\b|arrivals?\b|in\b|releases?\b|collections?\b|launch(?:es)?\b|drops?\b|season\b|this\b)/i;
   const found = [];
   for (const el of deepAll('button, [role="button"], a')) {
     const r = el.getBoundingClientRect();
@@ -1483,7 +1487,10 @@ async def _open_create_forms(page, page_url: str, pending, limit: int, tried: se
             opening = await _open_by_clicking(page, [label], hosted)
             if not opening.get("opened_by_clicking"):
                 continue
-            captured = await _capture_page(page, page.url, opened=True)
+            # Bounded like every page of a budgeted crawl: a "form" that is really a storefront page left open
+            # took minutes to check, and the whole crawl ran past the time its caller waits.
+            form_deadline = min(deadline, asyncio.get_running_loop().time() + FORM_CAPTURE_S)
+            captured = await _capture_page(page, page.url, opened=True, deadline=form_deadline)
             captured.update(opening)
             captured["opened_for_form"] = label
             pages_data.append(captured)
@@ -1960,7 +1967,8 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
                         opening = await _open_by_clicking(page, clicks, hosted)
                         # A click can move to another page - "Test Bots" in a sidebar does. The elements
                         # belong to where the clicks ended, so that is the page they are reported under.
-                        captured = await _capture_page(page, page.url, opened=True)
+                        captured = await _capture_page(page, page.url, opened=True,
+                                                       deadline=deadline if share_time else None)
                         captured.update(opening)
                         if overlays:
                             captured["overlays_on_arrival"] = overlays
