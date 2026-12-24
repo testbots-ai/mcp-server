@@ -1706,6 +1706,21 @@ def _openers(open_by_clicking, open_each) -> list:
     return [prefix + entry for entry in each]
 
 
+async def _settled_url(page, cap_s: float = 8.0, still_s: float = 1.5) -> str:
+    """The page's address once it stops moving: polled until unchanged for still_s, at most cap_s."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + cap_s
+    last, since = page.url, loop.time()
+    while loop.time() < end:
+        await asyncio.sleep(0.25)
+        now = page.url
+        if now != last:
+            last, since = now, loop.time()
+        elif loop.time() - since >= still_s:
+            break
+    return last
+
+
 def _opener_label(clicks: list) -> str:
     return " > ".join(clicks)
 
@@ -1888,7 +1903,10 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
             # for an already-signed-in session — confirmed live against saucedemo.com, where
             # login redirects to /inventory.html but "/" still renders the form, so a
             # credentialed crawl returned nothing but the three login-page fields.
-            post_login_url = login_page.url
+            # Where the sign-in settles, not a page it passes through: an app that lands on a
+            # transitional /checking page and moves on to its dashboard a moment later gave that
+            # page a place of the crawl's few, so a short crawl ended before the page asked for.
+            post_login_url = await _settled_url(login_page)
             auth["final_url"] = post_login_url
             await login_page.close()
 
@@ -1902,7 +1920,9 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
             pages_data.append(pre_auth_page)
             visited.add(_dedup_key(pre_auth_page["url"]))
 
-        while queue and len(visited) < max_pages:
+        # The page asked for, with forms or menus still to open on it, is opened whatever a redirect
+        # has already counted: the sign-in can land on that same page, or pass through others first.
+        while queue and (len(visited) < max_pages or opener_pending):
             if time_left_ms() <= 0 or (pages_data and time_left_ms() < MIN_PAGE_TIME_S * 1000):
                 # Stopped rather than overrun the caller's own timeout, which would lose every page
                 # already captured. What is left is reported, for a second call to pick up. A page
@@ -1912,7 +1932,8 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
                 break
             current_url = queue.pop(0)
             page_deadline = deadline
-            if _dedup_key(current_url) in visited:
+            asked_with_openers = opener_pending and _dedup_key(current_url) == _dedup_key(url)
+            if _dedup_key(current_url) in visited and not asked_with_openers:
                 continue
             kinds_seen[_page_kind(current_url)] = kinds_seen.get(_page_kind(current_url), 0) + 1
             visited.add(_dedup_key(current_url))
