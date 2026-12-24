@@ -634,7 +634,7 @@ async def _extract_locators(page: Page) -> list[dict]:
         const FIELD_BOX = '.ant-form-item, .MuiFormControl-root, .form-group, .field, [class*="form-item"], [class*="FormItem"], [class*="form-field"]';
         const fieldRules = (el, t, label) => {
             if (!/^(input|select|textarea)$/.test(t) && !/^(combobox|textbox)$/.test(el.getAttribute('role') || '')) return null;
-            const box = (deepClosest(el, FIELD_BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })());
+            const box = (deepClosest(el, FIELD_BOX) || (() => { let n = deepParent(el); for (let i = 0; n && i < 4; i++, n = deepParent(n)) { if (n.querySelector('label')) return n; } return null; })() || ownFieldBox(el));
             const boxLabel = box ? box.querySelector('label') : null;
             const marked = /\*\s*$|^\s*\*/.test(label || '') || /\*/.test(boxLabel ? boxLabel.textContent : '')
                 || !!(box && box.querySelector('.ant-form-item-required, .required, [class*="field-required" i], label[class*="required" i], abbr[title="required" i], [aria-label="required" i]'));
@@ -675,6 +675,24 @@ async def _extract_locators(page: Page) -> list[dict]:
             return `//${rowTag}[.//*[normalize-space(.)={row}]]${own}`;
         };
 
+        // A field's label the browser does not link to it: a component library that renders its own
+        // input (an Ant Design select) drops the id the label's "for" points at. Read from the field's
+        // own box only - the nearest one holding a label and no other field.
+        const FIELD = 'input:not([type="hidden"]), select, textarea';
+        const ownFieldBox = (el) => {
+            for (let n = deepParent(el), i = 0; n && i < 6; n = deepParent(n), i++) {
+                if (n.querySelectorAll(FIELD).length > 1) return null;
+                if (n.querySelector('label')) return n;
+            }
+            return null;
+        };
+        const unlinkedLabel = (el, t) => {
+            if (!/^(input|select|textarea)$/.test(t) || /^(checkbox|radio|hidden|submit|button|reset|file)$/i.test(el.type || '')) return '';
+            const box = ownFieldBox(el);
+            const text = box ? clean(box.querySelector('label').textContent) : '';
+            return text && text.length <= MAX_TEXT ? text : '';
+        };
+
         const elements = [];
         deepAll(
             'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="combobox"], [onclick], [data-crawl-pressable]'
@@ -684,7 +702,7 @@ async def _extract_locators(page: Page) -> list[dict]:
             const t = tag(el);
             const text = clean(el.textContent);
             const firstLine = clean((el.innerText || '').split('\n').find(s => s.trim()) || '');
-            const label = el.labels && el.labels[0] ? clean(el.labels[0].textContent) : '';
+            const label = (el.labels && el.labels[0] ? clean(el.labels[0].textContent) : '') || unlinkedLabel(el, t);
             const candidates = [];
             const add = (locateBy, locatorValue, basis) => { if (locatorValue) candidates.push({ locateBy, locatorValue, basis }); };
 
@@ -698,7 +716,7 @@ async def _extract_locators(page: Page) -> list[dict]:
             }
             // 2. A form field by the label the user reads next to it.
             if (label && label.length <= MAX_TEXT && /^(input|select|textarea)$/.test(t)) {
-                if (el.labels[0].htmlFor) add('xpath', `//*[@id=//label[normalize-space(.)=${lit(label)}]/@for]`, 'label');
+                if (el.labels && el.labels[0] && el.labels[0].htmlFor) add('xpath', `//*[@id=//label[normalize-space(.)=${lit(label)}]/@for]`, 'label');
                 add('xpath', `//label[normalize-space(.)=${lit(label)}]//${t}`, 'label');
                 add('xpath', `//label[normalize-space(.)=${lit(label)}]/following::${t}[1]`, 'label');
             }
