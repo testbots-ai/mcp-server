@@ -510,12 +510,20 @@ async def _reveal_login_form(page, hosted: bool) -> bool:
     whose "Log in" opens a dialog while a help panel that opens on first visit covers the button.
     A link is followed in this same page so a new-tab target is not lost; a button is clicked once
     any open panel is closed.
+
+    On a phone or tablet screen the control itself is commonly built only once a hamburger menu is
+    opened, so it does not exist in the DOM at all until then -- confirmed live against
+    wealthvista.io: sign-in succeeded on a desktop viewport but failed on a phone one with "no
+    sign-in form was found", solely because the menu covering "Log In" was never opened first.
     """
     trigger = page.locator("a:visible, button:visible").filter(
         has_text=re.compile(_LOGIN_TRIGGER, re.IGNORECASE)).first
+    opened_menu = None
     try:
         if not await trigger.count():
-            return False
+            opened_menu = await _open_phone_menu(page, set(), {"all": [], "valid": []})
+            if not opened_menu or not await trigger.count():
+                return False
         href = await trigger.evaluate("el => el.tagName === 'A' ? el.href : null")
         if href and not href.startswith("javascript:"):
             # The hosted server opens only public addresses, the same check every crawled page gets.
@@ -524,7 +532,9 @@ async def _reveal_login_form(page, hosted: bool) -> bool:
             await _goto(page, href, timeout=30_000)
             await _settle(page)
         else:
-            await page.keyboard.press("Escape")
+            # Escape would close the phone menu just opened above, hiding the trigger again.
+            if not opened_menu:
+                await page.keyboard.press("Escape")
             try:
                 await trigger.click(timeout=5_000)
             except Exception:
