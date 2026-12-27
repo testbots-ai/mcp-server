@@ -1768,7 +1768,13 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
     forms_left = max(0, min(int(open_create_forms or 0), MAX_CREATE_FORMS))
     forms_tried: set[str] = set()
 
-    base_domain = urlparse(url).netloc
+    # A login commonly lands on a different host than the one crawled (a marketing site's
+    # app.* subdomain) -- confirmed live against wealthvista.io: sign-in succeeded and reached
+    # app.wealthvista.io/dashboard, but every link found there was filtered out against
+    # wealthvista.io alone and the crawl never went a page further into the authenticated app,
+    # no matter how large max_pages or time_budget_s was. post_login_url's own host is added to
+    # this set once sign-in settles, below.
+    allowed_hosts = {urlparse(url).netloc}
     visited: set[str] = set()
     pages_data = progress.setdefault("pages", []) if progress is not None else []
 
@@ -1926,6 +1932,8 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
             # page a place of the crawl's few, so a short crawl ended before the page asked for.
             post_login_url = await _settled_url(login_page)
             auth["final_url"] = post_login_url
+            if post_login_url:
+                allowed_hosts.add(urlparse(post_login_url).netloc)
             await login_page.close()
 
         queue = [url]
@@ -2050,7 +2058,7 @@ async def _crawl(url: str, credentials: dict, max_pages: int, hosted: bool, foll
                     parsed = urlparse(link)
                     if (
                         parsed.scheme in ("http", "https")
-                        and parsed.netloc == base_domain
+                        and parsed.netloc in allowed_hosts
                         and _dedup_key(link) not in visited
                         and link not in queue
                     ):
