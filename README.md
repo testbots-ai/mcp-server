@@ -194,7 +194,7 @@ src/
   config/            settings, credentials, gateway route prefixes
   hosted/            OAuth 2.1 provider, consent page, dual auth, rate limit, audit
   tools/             local work — Playwright crawling, locator healing, doc parsing
-skills/              9 Claude Code workflow skills
+skills/v1/           Claude Code workflow skills, also served as MCP prompts (one folder per version)
 tests/               ~380 tests, pytest + pytest-asyncio
 ```
 

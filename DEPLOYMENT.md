@@ -12,7 +12,7 @@ additionally installs the curated workflow skills.
 
 ## Option A — Claude Code plugin (recommended)
 
-The repo doubles as a Claude Code plugin (`.claude-plugin/plugin.json` + `skills/*/SKILL.md` +
+The repo doubles as a Claude Code plugin (`.claude-plugin/plugin.json` + `skills/v1/*/SKILL.md` +
 `.mcp.json`). Installing it registers the MCP server AND the 9 workflow skills
 (`/testbots-test-architecture`, `/testbots-gen-from-url`, `/testbots-gen-from-requirements`, `/testbots-heal-locators`,
 `/testbots-run-bot`, `/testbots-schedule-bot`, `/testbots-view-report`, `/testbots-view-performance`,
@@ -142,7 +142,9 @@ stdout (`ahq.audit`), collected by Promtail into Loki as `app="ahq-mcp-server"`.
 
 ## Note on `skills/` vs `.claude/skills/`
 
-`skills/<name>/SKILL.md` is the plugin-distribution layout (what `/plugin install` picks up).
+`skills/<version>/<name>/SKILL.md` is the plugin-distribution layout (what `/plugin install` picks up).
+To add a version, copy `skills/v1/` to `skills/v2/`, then set `PROMPT_VERSION` in `src/prompts.py`
+and `skills` in `.claude-plugin/plugin.json`.
 `.claude/skills/*.md` is the repo-local layout that works when working inside this repo.
 They are the same content — when editing a skill, edit BOTH copies (or edit `.claude/skills/`
 and re-copy) until the repo-local copies are retired.

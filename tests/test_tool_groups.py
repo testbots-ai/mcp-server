@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from mcp.server.lowlevel.server import request_ctx
 
 from src import mcp_server
-from src.config.ahq_services import REPO_ROOT
 from src.mcp_server import TOOLS, list_tools
+from src.prompts import SKILLS_DIR
 from src.tool_groups import GROUPS, PROFILES, resolve_tool_names
 
 ALL_TOOL_NAMES = {t.name for t in TOOLS}
@@ -48,7 +48,7 @@ def _skill_tools() -> dict[str, set[str]]:
     only the bare tool name is meaningful to us.
     """
     out: dict[str, set[str]] = {}
-    for skill_md in sorted((REPO_ROOT / "skills").glob("*/SKILL.md")):
+    for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         text = skill_md.read_text(encoding="utf-8")
         frontmatter = text.split("---", 2)[1] if text.startswith("---") else ""
         out[skill_md.parent.name] = {
@@ -67,7 +67,7 @@ def _skill_body_tools() -> dict[str, set[str]]:
     whether or not the author remembered to declare it.
     """
     out: dict[str, set[str]] = {}
-    for skill_md in sorted((REPO_ROOT / "skills").glob("*/SKILL.md")):
+    for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         text = skill_md.read_text(encoding="utf-8")
         body = text.split("---", 2)[2] if text.startswith("---") else text
         out[skill_md.parent.name] = set(re.findall(r"`(\w+)`", body)) & ALL_TOOL_NAMES

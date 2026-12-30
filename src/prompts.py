@@ -8,6 +8,11 @@ from mcp.types import GetPromptResult, Prompt, PromptMessage, TextContent
 
 from src.config.ahq_services import REPO_ROOT
 
+# Which skills/<version>/ folder is served. .claude-plugin/plugin.json names the same one (pinned by
+# tests/test_prompts.py), so plugin installs and hosted clients never get different wording.
+PROMPT_VERSION = "v1"
+SKILLS_DIR = REPO_ROOT / "skills" / PROMPT_VERSION
+
 # extract_requirements reads a file off the SERVER's disk, which is meaningless/blocked when
 # hosted — the one skill whose workflow needs a hosted adaptation note.
 _HOSTED_NOTE = {
@@ -41,12 +46,11 @@ def parse_skill_md(text: str) -> tuple[dict, str]:
 
 
 def load_skill_prompts() -> dict[str, dict]:
-    """name -> {"description": ..., "body": ...}; empty if skills/ is absent (pip-install edge)."""
+    """name -> {"description": ..., "body": ...}; empty if SKILLS_DIR is absent (pip-install edge)."""
     prompts: dict[str, dict] = {}
-    skills_dir = REPO_ROOT / "skills"
-    if not skills_dir.is_dir():
+    if not SKILLS_DIR.is_dir():
         return prompts
-    for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
+    for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         try:
             meta, body = parse_skill_md(skill_md.read_text(encoding="utf-8"))
         except OSError:

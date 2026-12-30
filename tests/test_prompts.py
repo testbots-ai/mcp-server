@@ -1,6 +1,14 @@
+import json
 from pathlib import Path
 
-from src.prompts import SKILL_PROMPTS, get_skill_prompt, list_skill_prompts, parse_skill_md
+from src.prompts import (
+    PROMPT_VERSION,
+    SKILL_PROMPTS,
+    SKILLS_DIR,
+    get_skill_prompt,
+    list_skill_prompts,
+    parse_skill_md,
+)
 
 EXPECTED_SKILLS = {
     "testbots-dashboard",
@@ -14,6 +22,11 @@ EXPECTED_SKILLS = {
     "testbots-view-performance",
     "testbots-view-report",
 }
+
+
+def test_plugin_serves_the_same_version_as_mcp():
+    plugin = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert plugin["skills"] == f"./skills/{PROMPT_VERSION}/"
 
 
 def test_all_skills_parsed():
@@ -33,7 +46,7 @@ def test_names_and_descriptions_come_from_frontmatter():
     # Pinned against the file rather than a literal: the point is that descriptions are READ
     # from frontmatter, not hardcoded in prompts.py. A literal here fails on every copy edit,
     # which teaches people to update the assertion without reading what it was protecting.
-    frontmatter = (Path("skills/testbots-run-bot/SKILL.md").read_text(encoding="utf-8")
+    frontmatter = ((SKILLS_DIR / "testbots-run-bot" / "SKILL.md").read_text(encoding="utf-8")
                    .split("description:", 1)[1].splitlines()[0].strip())
     assert prompts["testbots-run-bot"].description == frontmatter
     assert all(p.description for p in prompts.values())
